@@ -17,6 +17,21 @@ ever sees a window's own pixels. Instead it gives you two things:
    use Zoom's or Huddle's **Share Window** mode on a window that's already
    perfectly sized.
 
+## Installing it
+
+Turbot isn't notarized or code-signed (no Apple Developer account behind it),
+so macOS Gatekeeper will refuse to open it the normal way the first time.
+
+1. Get `Turbot.dmg` (from a [Release](../../releases) if one's published, or
+   build it yourself — see [Development](#development) below).
+2. Open the `.dmg` and drag **Turbot.app** into **Applications**.
+3. Since the app is unsigned, a normal double-click will say it "can't be
+   opened" or "is damaged." Instead, **Control-click (or right-click)
+   Turbot.app → Open**, then confirm **Open** in the dialog. You only need to
+   do this once — after that it launches normally, including via Spotlight.
+4. On first use of **Snap Now**, macOS will ask for Accessibility permission
+   — see [Accessibility permission](#accessibility-permission) below.
+
 ## Why size matters
 
 - Screen/window capture always operates in **physical pixels**, while the
@@ -60,8 +75,11 @@ Requires Node.js, Rust, and Xcode Command Line Tools.
 ```bash
 npm install
 npm run tauri dev    # run in development
-npm run tauri build  # produce a distributable .app
+npm run tauri build  # produce Turbot.app and Turbot.dmg
 ```
+
+The build lands in `src-tauri/target/release/bundle/macos/Turbot.app` and
+`src-tauri/target/release/bundle/dmg/Turbot_<version>_aarch64.dmg`.
 
 The project is two Tauri windows sharing one Rust backend:
 
