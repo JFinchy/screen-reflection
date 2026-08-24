@@ -1,0 +1,26 @@
+html,
+body {
+  margin: 0;
+  background: transparent;
+  overflow: hidden;
+}
+
+#frame {
+  position: fixed;
+  inset: 8px;
+  box-sizing: border-box;
+  border: 3px solid #00e5ff;
+  border-radius: 6px;
+}
+
+#label {
+  position: absolute;
+  top: -30px;
+  left: 0;
+  background: #00e5ff;
+  color: #001014;
+  font: 600 12px/1.4 -apple-system, sans-serif;
+  padding: 2px 8px;
+  border-radius: 4px;
+  white-space: nowrap;
+}

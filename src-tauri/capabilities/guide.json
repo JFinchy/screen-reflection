@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "guide",
+  "description": "Capability for the guide/overlay window",
+  "windows": ["guide"],
+  "permissions": [
+    "core:window:allow-set-ignore-cursor-events"
+  ]
+}
