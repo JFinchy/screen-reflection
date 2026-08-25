@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Turbot",
+  "productName": "Screen Reflection",
   "version": "0.1.0",
-  "identifier": "com.jacobfinch.turbot",
+  "identifier": "com.jacobfinch.screen-reflection",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:14200",
@@ -15,7 +15,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Turbot",
+        "title": "Screen Reflection Controls",
         "url": "index.html",
         "width": 420,
         "height": 640,
@@ -23,19 +23,68 @@
         "center": true
       },
       {
-        "label": "guide",
-        "title": "Turbot Guide",
+        "label": "guide-top",
+        "title": "Screen Reflection Guide",
         "url": "overlay.html",
-        "width": 1280,
-        "height": 720,
+        "width": 200,
+        "height": 18,
         "transparent": true,
         "decorations": false,
         "alwaysOnTop": true,
         "shadow": false,
         "skipTaskbar": true,
         "resizable": false,
-        "visible": false,
-        "focus": false
+        "visible": false
+      },
+      {
+        "label": "guide-bottom",
+        "title": "Screen Reflection Guide",
+        "url": "overlay.html",
+        "width": 200,
+        "height": 18,
+        "transparent": true,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "shadow": false,
+        "skipTaskbar": true,
+        "resizable": false,
+        "visible": false
+      },
+      {
+        "label": "guide-left",
+        "title": "Screen Reflection Guide",
+        "url": "overlay.html",
+        "width": 18,
+        "height": 200,
+        "transparent": true,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "shadow": false,
+        "skipTaskbar": true,
+        "resizable": false,
+        "visible": false
+      },
+      {
+        "label": "guide-right",
+        "title": "Screen Reflection Guide",
+        "url": "overlay.html",
+        "width": 18,
+        "height": 200,
+        "transparent": true,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "shadow": false,
+        "skipTaskbar": true,
+        "resizable": false,
+        "visible": false
+      },
+      {
+        "label": "mirror",
+        "title": "Screen Reflection",
+        "url": "mirror.html",
+        "width": 960,
+        "height": 540,
+        "visible": false
       }
     ],
     "security": {
@@ -45,6 +94,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "createUpdaterArtifacts": true,
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -52,5 +102,13 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI4Q0M5MjUzOTQyMENEMTcKUldRWHpTQ1VVNUxNS0VOdmZhU3NpdjQ5ejREakFhSHU0T2tLeGcwb0JBMTlPVU1RQ3E4RGt0cVMK",
+      "endpoints": [
+        "https://github.com/JFinchy/screen-reflection/releases/latest/download/latest.json"
+      ]
+    }
   }
 }

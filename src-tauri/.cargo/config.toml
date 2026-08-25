@@ -1,0 +1,18 @@
+[env]
+# screencapturekit's Swift bridge needs macOS 12.3+ (ScreenCaptureKit's own
+# minimum); below that, linking pulls in Swift concurrency back-deployment
+# shims. This also just reflects the app's real minimum OS requirement now.
+MACOSX_DEPLOYMENT_TARGET = "12.3"
+
+[target.aarch64-apple-darwin]
+rustflags = [
+    # The linker looks for libswiftCompatibility*.a under the Xcode.app-style
+    # nested toolchain path, which doesn't exist with bare Command Line Tools
+    # (no full Xcode.app installed) — the libraries are actually right here.
+    "-L", "/Library/Developer/CommandLineTools/usr/lib/swift/macosx",
+    # The binary references Swift runtime dylibs (e.g. libswift_Concurrency)
+    # via @rpath, but gets no LC_RPATH pointing at the system Swift runtime
+    # unless we add one explicitly — without it, the app crashes on launch
+    # with "Library not loaded: @rpath/libswift_Concurrency.dylib".
+    "-C", "link-arg=-Wl,-rpath,/usr/lib/swift",
+]

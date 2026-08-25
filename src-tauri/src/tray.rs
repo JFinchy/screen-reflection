@@ -2,14 +2,14 @@ use tauri::{
     image::Image,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
-    AppHandle, Manager,
+    AppHandle, Emitter, Manager,
 };
 
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
-    let show_panel = MenuItem::with_id(app, "show_panel", "Show Turbot", true, None::<&str>)?;
+    let show_panel = MenuItem::with_id(app, "show_panel", "Show Controls", true, None::<&str>)?;
     let show_guide = MenuItem::with_id(app, "show_guide", "Show Guide", true, None::<&str>)?;
     let hide_guide = MenuItem::with_id(app, "hide_guide", "Hide Guide", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit Turbot", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit Screen Reflection", true, None::<&str>)?;
 
     let menu = Menu::with_items(
         app,
@@ -36,15 +36,14 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     let _ = w.set_focus();
                 }
             }
+            // The guide is four separate border-strip windows driven from JS
+            // (src/frame.ts), so the tray just asks the main window's JS to
+            // show/hide them rather than touching a "guide" window directly.
             "show_guide" => {
-                if let Some(w) = app.get_webview_window("guide") {
-                    let _ = w.show();
-                }
+                let _ = app.emit("tray-show-guide", ());
             }
             "hide_guide" => {
-                if let Some(w) = app.get_webview_window("guide") {
-                    let _ = w.hide();
-                }
+                let _ = app.emit("tray-hide-guide", ());
             }
             "quit" => app.exit(0),
             _ => {}

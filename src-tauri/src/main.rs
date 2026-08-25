@@ -2,5 +2,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    turbot_lib::run()
+    screen_reflection_lib::run()
 }

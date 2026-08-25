@@ -4,13 +4,18 @@
     <meta charset="UTF-8" />
     <link rel="stylesheet" href="/src/styles.css" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Turbot</title>
+    <title>Screen Reflection</title>
   </head>
 
   <body>
     <main class="container">
-      <h1>Turbot</h1>
+      <h1>Screen Reflection</h1>
       <p class="subtitle">Frame the perfect share, then Zoom/Huddle it.</p>
+
+      <div id="updateBanner" class="banner update" hidden>
+        <p id="updateText"></p>
+        <button type="button" id="updateNow">Update Now</button>
+      </div>
 
       <section class="field">
         <label for="display">Display</label>
@@ -52,17 +57,34 @@
       </section>
 
       <section class="field">
-        <label for="targetApp">Snap this app's window to the frame</label>
+        <button type="button" id="mirrorToggle" class="primary">Start Mirroring</button>
+        <p class="hint">
+          Captures just the framed zone into a "Screen Reflection" window —
+          share that window in Slack instead of your whole screen.
+        </p>
+        <div id="mirrorStatus" class="hint"></div>
+      </section>
+
+      <div id="screenRecordingBanner" class="banner" hidden>
+        <p>Screen Reflection needs Screen Recording permission to mirror the framed zone.</p>
+        <button type="button" id="openScreenRecordingSettings">Open Settings</button>
+      </div>
+
+      <section class="field">
+        <label for="targetApp">Match this app and the guide</label>
         <div class="row">
           <select id="targetApp"></select>
           <button type="button" id="refreshApps">⟳</button>
         </div>
-        <button type="button" id="snap" class="primary">Snap Now</button>
+        <div class="field row actions">
+          <button type="button" id="snap" class="primary">Snap App to Guide</button>
+          <button type="button" id="fitGuide" class="primary">Fit Guide to App</button>
+        </div>
         <div id="snapStatus" class="hint"></div>
       </section>
 
       <div id="a11yBanner" class="banner" hidden>
-        <p>Turbot needs Accessibility permission to resize other windows.</p>
+        <p>Screen Reflection needs Accessibility permission to resize other windows.</p>
         <button type="button" id="openSettings">Open Settings</button>
       </div>
     </main>

@@ -1,9 +1,18 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "guide",
-  "description": "Capability for the guide/overlay window",
-  "windows": ["guide"],
+  "description": "Capability for the guide border-strip windows",
+  "windows": ["guide-top", "guide-bottom", "guide-left", "guide-right"],
   "permissions": [
-    "core:window:allow-set-ignore-cursor-events"
+    "core:default",
+    "core:window:allow-set-position",
+    "core:window:allow-set-size",
+    "core:window:allow-outer-position",
+    "core:window:allow-outer-size",
+    "core:window:allow-scale-factor",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "core:window:allow-is-visible",
+    "core:window:allow-set-focus"
   ]
 }
