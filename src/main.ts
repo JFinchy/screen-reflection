@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { emitTo, listen } from "@tauri-apps/api/event";
 import { check as checkForUpdate, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import {
@@ -20,6 +20,7 @@ import {
   showFrame,
   type FrameRect,
 } from "./frame";
+import { MirrorRequestGate } from "./mirrorRequestGate.ts";
 
 let monitorList: MonitorInfo[] = [];
 let aspect: Aspect = "16:9";
@@ -41,6 +42,37 @@ const screenRecordingBanner = document.getElementById("screenRecordingBanner") a
 
 let pendingUpdate: Update | null = null;
 let isMirroring = false;
+let mirrorOperationInFlight = false;
+let mirrorRequestCounter = 0;
+const mirrorRequests = new MirrorRequestGate();
+let pendingMirrorStart: {
+  requestId: string;
+  resolve: () => void;
+  reject: (error: Error) => void;
+} | null = null;
+
+interface MirrorRequestEvent {
+  requestId: string;
+}
+
+interface MirrorStoppedEvent {
+  requestId: string | null;
+}
+
+interface MirrorErrorEvent extends MirrorRequestEvent {
+  message: string;
+}
+
+// Capture reconfiguration is expensive and asynchronous. Keep only the most
+// recent guide geometry and allow one request in flight instead of creating
+// an unbounded invoke backlog during a border drag.
+const MIRROR_REGION_UPDATE_MS = 50;
+const MIRROR_REGION_MAX_RETRIES = 3;
+type MirrorRegion = FrameRect & { scaleFactor: number; requestId: string };
+let queuedMirrorRegion: MirrorRegion | null = null;
+let mirrorRegionTimer: number | null = null;
+let mirrorRegionUpdateRunning = false;
+let mirrorRegionRetryCount = 0;
 
 function currentDisplay(): MonitorInfo {
   return monitorList[Number(displaySelect.value)];
@@ -153,6 +185,66 @@ async function updateGuideLive() {
   });
 }
 
+function scheduleMirrorRegionFlush(delay = MIRROR_REGION_UPDATE_MS) {
+  if (mirrorRegionTimer !== null) return;
+  mirrorRegionTimer = window.setTimeout(() => {
+    mirrorRegionTimer = null;
+    void flushMirrorRegionUpdate();
+  }, delay);
+}
+
+async function flushMirrorRegionUpdate() {
+  if (mirrorRegionUpdateRunning || !queuedMirrorRegion) return;
+
+  const region = queuedMirrorRegion;
+  queuedMirrorRegion = null;
+  mirrorRegionUpdateRunning = true;
+  try {
+    await invoke("update_mirror_region", { ...region });
+    if (mirrorRequests.isCurrent(region.requestId)) {
+      mirrorRegionRetryCount = 0;
+      mirrorStatusEl.textContent = 'Mirroring — share "Screen Reflection" in Slack.';
+    }
+  } catch (err) {
+    console.error("Failed to update mirror region", err);
+    if (!mirrorRequests.isCurrent(region.requestId)) return;
+
+    // A newer coalesced region supersedes this failure and gets its own bounded
+    // retry budget. Otherwise retry the newest failed geometry with backoff.
+    if (queuedMirrorRegion === null && mirrorRegionRetryCount < MIRROR_REGION_MAX_RETRIES) {
+      mirrorRegionRetryCount += 1;
+      queuedMirrorRegion = region;
+      scheduleMirrorRegionFlush(250 * 2 ** (mirrorRegionRetryCount - 1));
+    } else if (queuedMirrorRegion === null) {
+      // Capture is still healthy at the last applied geometry. Surface a clear
+      // terminal reconciliation action instead of silently abandoning this one.
+      mirrorStatusEl.textContent =
+        "Mirror region update failed after 3 retries. Move or resize the guide to retry.";
+    }
+  } finally {
+    mirrorRegionUpdateRunning = false;
+    if (queuedMirrorRegion) scheduleMirrorRegionFlush();
+  }
+}
+
+function queueMirrorRegionUpdate(frame: FrameRect) {
+  const requestId = mirrorRequests.current();
+  if (!requestId) return;
+  const scaleFactor = scaleFactorForPoint(frame.x + frame.width / 2, frame.y + frame.height / 2);
+  queuedMirrorRegion = { ...frame, scaleFactor, requestId };
+  mirrorRegionRetryCount = 0;
+  scheduleMirrorRegionFlush();
+}
+
+function clearQueuedMirrorRegionUpdates() {
+  queuedMirrorRegion = null;
+  mirrorRegionRetryCount = 0;
+  if (mirrorRegionTimer !== null) {
+    window.clearTimeout(mirrorRegionTimer);
+    mirrorRegionTimer = null;
+  }
+}
+
 // Reflects manual border drags (which bypass the aspect lock) back into the
 // control panel, so its fields never show stale values. Also keeps an
 // in-progress mirror's capture region following the guide.
@@ -168,8 +260,7 @@ function setupGuideSync() {
     updateBadge();
 
     if (isMirroring) {
-      const scaleFactor = scaleFactorForPoint(payload.x + payload.width / 2, payload.y + payload.height / 2);
-      invoke("update_mirror_region", { ...payload, scaleFactor });
+      queueMirrorRegionUpdate(payload);
     }
   });
 }
@@ -190,46 +281,146 @@ async function checkScreenRecording(): Promise<boolean> {
   return ok;
 }
 
-async function startMirroring() {
-  const frame = await readFrameRect();
-  if (!frame) {
-    mirrorStatusEl.textContent = "Show the guide first.";
-    return;
-  }
-  if (!(await checkScreenRecording())) return;
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
 
-  const scaleFactor = scaleFactorForPoint(frame.x + frame.width / 2, frame.y + frame.height / 2);
-  try {
-    await invoke("start_mirror", { ...frame, scaleFactor });
-    isMirroring = true;
-    mirrorToggleBtn.textContent = "Stop Mirroring";
-    mirrorStatusEl.textContent = 'Mirroring — share "Screen Reflection" in Slack.';
-  } catch (err) {
-    mirrorStatusEl.textContent = err instanceof Error ? err.message : String(err);
-  }
+function setMirrorOperationInFlight(inFlight: boolean, label?: string) {
+  mirrorOperationInFlight = inFlight;
+  mirrorToggleBtn.disabled = inFlight;
+  mirrorToggleBtn.textContent = label ?? (isMirroring ? "Stop Mirroring" : "Start Mirroring");
+}
+
+function waitForMirrorStart(requestId: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    pendingMirrorStart = { requestId, resolve, reject };
+  });
+}
+
+function rejectPendingMirrorStart(requestId: string, message: string) {
+  if (pendingMirrorStart?.requestId !== requestId) return;
+  const pending = pendingMirrorStart;
+  pendingMirrorStart = null;
+  pending.reject(new Error(message));
 }
 
 function resetMirrorUI() {
   isMirroring = false;
+  clearQueuedMirrorRegionUpdates();
   mirrorToggleBtn.textContent = "Start Mirroring";
   mirrorStatusEl.textContent = "";
 }
 
+async function startMirroring() {
+  if (mirrorOperationInFlight || isMirroring) return;
+  setMirrorOperationInFlight(true, "Starting…");
+  mirrorRequestCounter += 1;
+  const requestId = `mirror-${Date.now()}-${mirrorRequestCounter}`;
+  mirrorRequests.replace(requestId);
+
+  try {
+    const frame = await readFrameRect();
+    if (!frame) throw new Error("Show the guide first.");
+    if (!(await checkScreenRecording())) {
+      if (mirrorRequests.clear(requestId)) resetMirrorUI();
+      return;
+    }
+    if (!mirrorRequests.isCurrent(requestId)) return;
+
+    const scaleFactor = scaleFactorForPoint(frame.x + frame.width / 2, frame.y + frame.height / 2);
+    const started = waitForMirrorStart(requestId);
+    try {
+      // The mirror window invokes Rust so its request-scoped Channel delivers
+      // into its own context. emitTo delivery alone is not a successful start.
+      await emitTo("mirror", "mirror-start", { ...frame, scaleFactor, requestId });
+      await started;
+    } catch (err) {
+      if (pendingMirrorStart?.requestId === requestId) pendingMirrorStart = null;
+      throw err;
+    }
+
+    if (!mirrorRequests.isCurrent(requestId)) return;
+    isMirroring = true;
+    mirrorStatusEl.textContent = 'Mirroring — share "Screen Reflection" in Slack.';
+  } catch (err) {
+    // A failure from an older request must not reset a newer active session.
+    if (mirrorRequests.clear(requestId)) {
+      resetMirrorUI();
+      mirrorStatusEl.textContent = errorMessage(err);
+    }
+  } finally {
+    setMirrorOperationInFlight(false);
+  }
+}
+
 async function stopMirroring() {
-  await invoke("stop_mirror");
-  resetMirrorUI();
+  if (mirrorOperationInFlight) return;
+  const requestId = mirrorRequests.current();
+  if (!requestId) {
+    resetMirrorUI();
+    return;
+  }
+
+  setMirrorOperationInFlight(true, "Stopping…");
+  let stopError: string | null = null;
+  try {
+    await invoke("stop_mirror", { requestId });
+  } catch (err) {
+    stopError = errorMessage(err);
+  } finally {
+    // Rust disables and detaches the session even when SCK stop returns an
+    // error, so the actual terminal state is stopped rather than "Mirroring".
+    mirrorRequests.clear(requestId);
+    resetMirrorUI();
+    if (stopError) mirrorStatusEl.textContent = stopError;
+    setMirrorOperationInFlight(false);
+  }
 }
 
 async function toggleMirroring() {
+  if (mirrorOperationInFlight) return;
   if (isMirroring) await stopMirroring();
   else await startMirroring();
 }
 
 // The mirror window can also stop on its own (e.g. closed via its titlebar
-// button) — this keeps the control panel from showing a stale "Mirroring"
-// state when that happens.
+// button). Request identity prevents an old stopped/error event from resetting
+// a newer active or starting session.
 function setupMirrorSync() {
-  listen("mirror-stopped", resetMirrorUI);
+  listen<MirrorRequestEvent>("mirror-started", ({ payload }) => {
+    if (pendingMirrorStart?.requestId === payload.requestId) {
+      const pending = pendingMirrorStart;
+      pendingMirrorStart = null;
+      pending.resolve();
+    }
+    if (!mirrorRequests.isCurrent(payload.requestId)) {
+      // Defense in depth for a start which completed after cancellation. Rust
+      // request-checks this stop, so a newer capture cannot be affected.
+      void invoke("stop_mirror", { requestId: payload.requestId }).catch((err) => {
+        console.error("Failed to clean up a stale mirror start", err);
+      });
+    }
+  });
+
+  listen<MirrorErrorEvent>("mirror-start-failed", ({ payload }) => {
+    rejectPendingMirrorStart(payload.requestId, payload.message);
+  });
+
+  listen<MirrorStoppedEvent>("mirror-stopped", ({ payload }) => {
+    const current = mirrorRequests.current();
+    const matches = payload.requestId === null ? current !== null : payload.requestId === current;
+    if (!matches || !current) return;
+    mirrorRequests.clear(current);
+    rejectPendingMirrorStart(current, "Mirror stopped before the start completed.");
+    resetMirrorUI();
+  });
+
+  listen<MirrorErrorEvent>("mirror-error", ({ payload }) => {
+    if (!mirrorRequests.clear(payload.requestId)) return;
+    rejectPendingMirrorStart(payload.requestId, payload.message);
+    resetMirrorUI();
+    mirrorStatusEl.textContent = payload.message;
+  });
 }
 
 async function checkForUpdates() {

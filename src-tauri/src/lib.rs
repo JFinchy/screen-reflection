@@ -1,5 +1,6 @@
 mod capture;
 mod monitors;
+mod native_mirror;
 mod snap;
 mod tray;
 

@@ -102,6 +102,9 @@ npm run tauri dev    # run in development
 npm run tauri build  # produce Screen Reflection.app and its .dmg
 ```
 
+Capture and encoding code is optimized in both development and release builds;
+use the release app for representative performance testing.
+
 The build lands in `src-tauri/target/release/bundle/macos/Screen Reflection.app`
 and `src-tauri/target/release/bundle/dmg/Screen Reflection_<version>_aarch64.dmg`.
 
@@ -111,25 +114,44 @@ forming the guide's outline + the live mirror) sharing one Rust backend:
 - `index.html` / `src/main.ts` — the control panel.
 - `overlay.html` / `src/overlay.ts` — one border-strip window; which edge it
   is (top/bottom/left/right) is read from its own window label at runtime.
-- `mirror.html` / `src/mirror.ts` — the live mirror window; just an `<img>`
-  updated on every captured frame.
+- `mirror.html` / `src/mirror.ts` — the live mirror window; a native
+  `AVSampleBufferDisplayLayer` renderer on macOS 14+, with the compressed-frame
+  canvas preserved underneath for older systems and runtime fallback. JPEG
+  mode uses one-frame backpressure so rendering cannot build up a latency
+  backlog.
 - `src/frame.ts` — shared geometry math and the four-window positioning logic
   used by both the control panel and the border strips.
 - `src-tauri/src/monitors.rs` — display detection.
 - `src-tauri/src/snap.rs` — Accessibility permission check and window
   snapping via AppleScript.
 - `src-tauri/src/capture.rs` — Screen Recording permission check and the
-  ScreenCaptureKit capture pipeline (crops to the guide's zone, JPEG-encodes
-  each frame, and emits it to the mirror window).
+  ScreenCaptureKit capture pipeline (crops to the guide's zone, caps oversized
+  captures, and either enqueues original samples for native rendering or
+  JPEG-encodes frames for the acknowledged canvas fallback).
+- `src-tauri/src/native_mirror.rs` — main-thread native view/layer ownership
+  and the synchronized, generation-checked native renderer interface.
 - `src-tauri/src/tray.rs` — the menu bar icon and its menu.
 
 macOS 12.3+ only (ScreenCaptureKit's own minimum) — it relies on macOS-specific
-window transparency, Accessibility, and screen-capture APIs throughout.
+window transparency, Accessibility, and screen-capture APIs throughout. Native
+sample-buffer rendering is used on macOS 14+; macOS 12.3–13 and native runtime
+failures use the JPEG canvas path.
+
+### Known limitations
+
+Moving an active guide to a different display updates the capture geometry but
+does not migrate ScreenCaptureKit's display content filter. Stop and restart
+mirroring after crossing displays. The bounded region-update retry path does
+not attempt that content-filter migration.
+
+Although `screencapturekit` advertises macOS 12.3 support, version 8.0.1's Swift
+bridge declares macOS 13 in `Package.swift`. Actual macOS 12.3 runtime support
+therefore remains unverified.
 
 Linking against `screencapturekit`'s Swift bridge with bare Xcode Command
 Line Tools (no full Xcode.app) needs an explicit linker search path and a
-raised deployment target — both are already set in
-`src-tauri/.cargo/config.toml`.
+raised deployment target — both are already set in `.cargo/config.toml` at the
+repository root so root Cargo commands and Tauri builds use the same settings.
 
 ## Releasing an update
 

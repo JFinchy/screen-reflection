@@ -1,13 +1,163 @@
-import { listen } from "@tauri-apps/api/event";
+import { Channel, invoke } from "@tauri-apps/api/core";
+import { emit, emitTo, listen } from "@tauri-apps/api/event";
+import { MirrorRequestGate } from "./mirrorRequestGate.ts";
 
-interface MirrorFrame {
-  data: string;
+interface MirrorRegion {
+  x: number;
+  y: number;
   width: number;
   height: number;
+  scaleFactor: number;
 }
 
-const img = document.getElementById("frame") as HTMLImageElement;
+interface MirrorStartRequest extends MirrorRegion {
+  requestId: string;
+}
 
-listen<MirrorFrame>("mirror-frame", ({ payload }) => {
-  img.src = `data:image/jpeg;base64,${payload.data}`;
+interface MirrorStoppedEvent {
+  requestId: string | null;
+}
+
+interface MirrorErrorEvent {
+  requestId: string;
+  message: string;
+}
+
+interface PendingFrame {
+  requestId: string;
+  data: ArrayBuffer;
+}
+
+const canvas = document.getElementById("frame") as HTMLCanvasElement;
+const ctx = canvas.getContext("2d", { alpha: false })!;
+const requests = new MirrorRequestGate();
+
+// Frames arrive as raw JPEG bytes over an IPC channel (no JSON/base64
+// wrapping — see capture.rs), and only the latest one is ever kept. Every
+// channel handler, decode, paint, and acknowledgement is scoped to its explicit
+// request. Native fallback reuses the same request and Channel.
+let pending: PendingFrame | null = null;
+let rafScheduled = false;
+
+function scheduleDraw() {
+  if (rafScheduled) return;
+  rafScheduled = true;
+  requestAnimationFrame(() => void drawPending());
+}
+
+async function drawPending() {
+  rafScheduled = false;
+  const frame = pending;
+  pending = null;
+  if (!frame) return;
+  const { requestId, data } = frame;
+  if (!requests.isCurrent(requestId)) {
+    if (pending) scheduleDraw();
+    return;
+  }
+
+  let bitmap: ImageBitmap | null = null;
+  try {
+    bitmap = await createImageBitmap(new Blob([data], { type: "image/jpeg" }));
+    // A replacement may have arrived while this frame was decoding. Never let
+    // the old bitmap paint over the new session's canvas.
+    if (requests.isCurrent(requestId)) {
+      if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+      }
+      ctx.drawImage(bitmap, 0, 0);
+    }
+  } catch {
+    // A partial/corrupt frame is rare and harmless — the next one covers it.
+  } finally {
+    bitmap?.close();
+    // Release only the matching Rust session's single-frame gate. An old async
+    // draw must neither paint nor acknowledge its replacement.
+    if (requests.isCurrent(requestId)) {
+      try {
+        await emit("mirror-frame-presented", { requestId });
+      } catch {
+        // The window may already be closing.
+      }
+    }
+  }
+
+  if (pending) scheduleDraw();
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+async function handleStartRequest(payload: MirrorStartRequest) {
+  const { requestId } = payload;
+  if (!requests.isCurrent(requestId)) {
+    await emitTo("main", "mirror-start-failed", {
+      requestId,
+      message: "Mirror start was canceled before capture began.",
+    });
+    return;
+  }
+
+  // The control panel can't create this channel itself: a Channel delivers
+  // into whichever webview invoked the command that received it.
+  const channel = new Channel<ArrayBuffer>();
+  channel.onmessage = (data) => {
+    if (!requests.isCurrent(requestId)) return;
+    pending = { requestId, data };
+    scheduleDraw();
+  };
+
+  let rustStarted = false;
+  try {
+    await invoke("start_mirror", { ...payload, channel });
+    rustStarted = true;
+
+    if (!requests.isCurrent(requestId)) {
+      // A newer request or cancellation won while Rust was starting. This stop
+      // is request-checked in Rust, so it cannot tear down a newer session.
+      await invoke("stop_mirror", { requestId });
+    }
+    await emitTo("main", "mirror-started", { requestId });
+  } catch (err) {
+    // If start succeeded but stale cleanup/response failed, make a second safe
+    // attempt to prevent an unowned late stream. A stale ID is a no-op in Rust.
+    if (rustStarted) {
+      try {
+        await invoke("stop_mirror", { requestId });
+      } catch {
+        // The original error is more useful to the control panel.
+      }
+    }
+    if (requests.clear(requestId)) pending = null;
+    await emitTo("main", "mirror-start-failed", {
+      requestId,
+      message: errorMessage(err),
+    });
+  }
+}
+
+// Tauri event delivery is not completion of the async command. Serialize the
+// actual invoke calls as well as disabling the control-panel toggle, so older
+// explicit starts cannot overtake newer ones.
+let startQueue: Promise<void> = Promise.resolve();
+listen<MirrorStartRequest>("mirror-start", ({ payload }) => {
+  // Invalidate old channel handlers and async draws immediately on delivery,
+  // before this request waits behind an older invoke in startQueue.
+  requests.replace(payload.requestId);
+  pending = null;
+  startQueue = startQueue
+    .then(() => handleStartRequest(payload))
+    .catch((err) => console.error("Unexpected mirror start failure", err));
+});
+
+listen<MirrorStoppedEvent>("mirror-stopped", ({ payload }) => {
+  const current = requests.current();
+  const invalidated = payload.requestId === null ? current !== null && requests.clear(current) : requests.clear(payload.requestId);
+  if (invalidated) pending = null;
+});
+
+listen<MirrorErrorEvent>("mirror-error", ({ payload }) => {
+  if (requests.clear(payload.requestId)) pending = null;
 });
