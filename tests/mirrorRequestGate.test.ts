@@ -23,6 +23,15 @@ test("an old terminal event cannot clear a newer request", () => {
   assert.equal(gate.current(), null);
 });
 
+test("a null stopped event never matches an explicit request", () => {
+  const gate = new MirrorRequestGate();
+  gate.replace("newer-request");
+
+  assert.equal(gate.matchesStopped(null), false);
+  assert.equal(gate.matchesStopped("older-request"), false);
+  assert.equal(gate.matchesStopped("newer-request"), true);
+});
+
 test("native fallback can retain the channel identity without reopening old sessions", () => {
   const gate = new MirrorRequestGate();
   gate.replace("shared-request");

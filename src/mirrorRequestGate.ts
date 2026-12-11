@@ -25,4 +25,12 @@ export class MirrorRequestGate {
     this.#currentRequestId = null;
     return true;
   }
+
+  /**
+   * A bare stopped event has no identity and therefore cannot safely clear
+   * whatever explicit request happens to be current when it is delivered.
+   */
+  matchesStopped(requestId: string | null): boolean {
+    return requestId !== null && this.isCurrent(requestId);
+  }
 }

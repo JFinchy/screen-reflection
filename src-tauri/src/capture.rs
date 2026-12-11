@@ -246,6 +246,30 @@ fn invalidate_session(app: &AppHandle, next_request_id: Option<String>) -> Inval
     }
 }
 
+/// Atomically invalidate only the named request. Checking and invalidating in
+/// separate lock acquisitions would let a newer session publish in between and
+/// then be stopped by this older cleanup.
+fn invalidate_session_for_request(
+    app: &AppHandle,
+    expected_request_id: &str,
+) -> Option<InvalidatedCapture> {
+    let state = app.state::<CaptureState>();
+    let mut inner = lock_capture_state(&state);
+    if inner.request_id.as_deref() != Some(expected_request_id) {
+        return None;
+    }
+    inner.generation = inner.generation.wrapping_add(1);
+    let request_id = inner.request_id.take();
+    let previous = inner.session.take();
+    if let Some(previous) = &previous {
+        previous.active.store(false, Ordering::Release);
+    }
+    Some(InvalidatedCapture {
+        request_id,
+        previous,
+    })
+}
+
 fn generation_is_current(app: &AppHandle, generation: u64) -> bool {
     let state = app.state::<CaptureState>();
     let is_current = lock_capture_state(&state).generation == generation;
@@ -833,17 +857,13 @@ pub fn update_mirror_region(
 
 #[tauri::command]
 pub fn stop_mirror(app: AppHandle, request_id: String) -> Result<(), String> {
-    let is_current = {
-        let state = app.state::<CaptureState>();
-        let inner = lock_capture_state(&state);
-        inner.request_id.as_deref() == Some(request_id.as_str())
-    };
+    let mtm = main_thread_marker()?;
     // A delayed stop for an old request must never tear down its replacement.
-    if is_current {
-        stop_capture(&app)
-    } else {
-        Ok(())
-    }
+    // The identity check and invalidation happen under one lock acquisition.
+    let Some(invalidated) = invalidate_session_for_request(&app, &request_id) else {
+        return Ok(());
+    };
+    finish_stop(&app, mtm, invalidated)
 }
 
 fn hide_mirror(app: &AppHandle) {
@@ -856,17 +876,29 @@ fn hide_mirror(app: &AppHandle) {
 /// control panel so its "Stop Mirroring" button/status don't go stale.
 /// Shared by the `stop_mirror` command and the mirror window's close-request
 /// handler (src/lib.rs). Cleanup continues even if SCK's stop call fails.
-pub fn stop_capture(app: &AppHandle) -> Result<(), String> {
-    let mtm = main_thread_marker()?;
-    let invalidated = invalidate_session(app, None);
+fn finish_stop(
+    app: &AppHandle,
+    mtm: MainThreadMarker,
+    invalidated: InvalidatedCapture,
+) -> Result<(), String> {
     let result = if let Some(previous) = invalidated.previous {
         teardown_session(app, mtm, previous)
     } else {
         Ok(())
     };
     hide_mirror(app);
-    emit_mirror_stopped(app, invalidated.request_id);
+    // A redundant close with no active request must not broadcast a null ID
+    // that a delayed listener could mistake for its newer session.
+    if invalidated.request_id.is_some() {
+        emit_mirror_stopped(app, invalidated.request_id);
+    }
     result
+}
+
+pub fn stop_capture(app: &AppHandle) -> Result<(), String> {
+    let mtm = main_thread_marker()?;
+    let invalidated = invalidate_session(app, None);
+    finish_stop(app, mtm, invalidated)
 }
 
 #[cfg(test)]

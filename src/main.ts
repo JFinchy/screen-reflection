@@ -49,7 +49,10 @@ let pendingMirrorStart: {
   requestId: string;
   resolve: () => void;
   reject: (error: Error) => void;
+  timeout: number;
 } | null = null;
+let mirrorReady = false;
+let mirrorReadyWaiters: Array<() => void> = [];
 
 interface MirrorRequestEvent {
   requestId: string;
@@ -68,6 +71,8 @@ interface MirrorErrorEvent extends MirrorRequestEvent {
 // an unbounded invoke backlog during a border drag.
 const MIRROR_REGION_UPDATE_MS = 50;
 const MIRROR_REGION_MAX_RETRIES = 3;
+const MIRROR_START_TIMEOUT_MS = 10_000;
+const MIRROR_READY_TIMEOUT_MS = 3_000;
 type MirrorRegion = FrameRect & { scaleFactor: number; requestId: string };
 let queuedMirrorRegion: MirrorRegion | null = null;
 let mirrorRegionTimer: number | null = null;
@@ -291,17 +296,53 @@ function setMirrorOperationInFlight(inFlight: boolean, label?: string) {
   mirrorToggleBtn.textContent = label ?? (isMirroring ? "Stop Mirroring" : "Start Mirroring");
 }
 
+function settlePendingMirrorStart(requestId: string, error?: Error) {
+  if (pendingMirrorStart?.requestId !== requestId) return;
+  const pending = pendingMirrorStart;
+  pendingMirrorStart = null;
+  window.clearTimeout(pending.timeout);
+  if (error) pending.reject(error);
+  else pending.resolve();
+}
+
 function waitForMirrorStart(requestId: string): Promise<void> {
   return new Promise((resolve, reject) => {
-    pendingMirrorStart = { requestId, resolve, reject };
+    const timeout = window.setTimeout(() => {
+      if (pendingMirrorStart?.requestId !== requestId) return;
+      pendingMirrorStart = null;
+      // A late Rust start may still publish a session. Stop only this request;
+      // Rust treats an ID that is no longer current as a no-op.
+      void invoke("stop_mirror", { requestId }).catch((err) => {
+        console.error("Failed to clean up a timed-out mirror start", err);
+      });
+      reject(new Error("Timed out waiting for the mirror to start."));
+    }, MIRROR_START_TIMEOUT_MS);
+    pendingMirrorStart = { requestId, resolve, reject, timeout };
+  });
+}
+
+async function waitForMirrorReady(): Promise<void> {
+  if (mirrorReady) return;
+  // The mirror stops announcing after its first acknowledgement. Ask again in
+  // case this control panel reloaded after that acknowledgement was consumed.
+  void emitTo("mirror", "mirror-ready-request").catch((err) => {
+    console.error("Failed to request mirror readiness", err);
+  });
+  await new Promise<void>((resolve, reject) => {
+    const onReady = () => {
+      window.clearTimeout(timeout);
+      resolve();
+    };
+    const timeout = window.setTimeout(() => {
+      mirrorReadyWaiters = mirrorReadyWaiters.filter((waiter) => waiter !== onReady);
+      reject(new Error("The mirror window did not become ready."));
+    }, MIRROR_READY_TIMEOUT_MS);
+    mirrorReadyWaiters.push(onReady);
   });
 }
 
 function rejectPendingMirrorStart(requestId: string, message: string) {
-  if (pendingMirrorStart?.requestId !== requestId) return;
-  const pending = pendingMirrorStart;
-  pendingMirrorStart = null;
-  pending.reject(new Error(message));
+  settlePendingMirrorStart(requestId, new Error(message));
 }
 
 function resetMirrorUI() {
@@ -326,22 +367,43 @@ async function startMirroring() {
       return;
     }
     if (!mirrorRequests.isCurrent(requestId)) return;
+    await waitForMirrorReady();
+    if (!mirrorRequests.isCurrent(requestId)) return;
+    const latestFrame = await readFrameRect();
+    if (!latestFrame || !mirrorRequests.isCurrent(requestId)) return;
 
-    const scaleFactor = scaleFactorForPoint(frame.x + frame.width / 2, frame.y + frame.height / 2);
+    const scaleFactor = scaleFactorForPoint(
+      latestFrame.x + latestFrame.width / 2,
+      latestFrame.y + latestFrame.height / 2,
+    );
     const started = waitForMirrorStart(requestId);
     try {
       // The mirror window invokes Rust so its request-scoped Channel delivers
       // into its own context. emitTo delivery alone is not a successful start.
-      await emitTo("mirror", "mirror-start", { ...frame, scaleFactor, requestId });
+      await emitTo("mirror", "mirror-start", { ...latestFrame, scaleFactor, requestId });
       await started;
     } catch (err) {
-      if (pendingMirrorStart?.requestId === requestId) pendingMirrorStart = null;
+      settlePendingMirrorStart(requestId);
       throw err;
     }
 
     if (!mirrorRequests.isCurrent(requestId)) return;
     isMirroring = true;
     mirrorStatusEl.textContent = 'Mirroring — share "Screen Reflection" in Slack.';
+
+    // The user may have dragged or resized the guide while permission checks
+    // and Rust startup were in flight. Reconcile capture to the latest rect
+    // rather than leaving it at the geometry captured before those awaits. A
+    // failure here must not orphan the now-live capture: region retries and
+    // later guide changes can still reconcile it.
+    try {
+      const reconciledFrame = await readFrameRect();
+      if (reconciledFrame && mirrorRequests.isCurrent(requestId)) {
+        queueMirrorRegionUpdate(reconciledFrame);
+      }
+    } catch (err) {
+      console.error("Failed to reconcile mirror region after startup", err);
+    }
   } catch (err) {
     // A failure from an older request must not reset a newer active session.
     if (mirrorRequests.clear(requestId)) {
@@ -387,12 +449,23 @@ async function toggleMirroring() {
 // button). Request identity prevents an old stopped/error event from resetting
 // a newer active or starting session.
 function setupMirrorSync() {
+  listen("mirror-ready", () => {
+    mirrorReady = true;
+    void emitTo("mirror", "mirror-ready-ack").catch((err) => {
+      console.error("Failed to acknowledge mirror readiness", err);
+    });
+    const waiters = mirrorReadyWaiters;
+    mirrorReadyWaiters = [];
+    for (const waiter of waiters) waiter();
+  });
+  // If this panel reloaded after the mirror's initial acknowledgement, ask it
+  // to announce readiness again. The mirror also announces on module load.
+  void emitTo("mirror", "mirror-ready-request").catch((err) => {
+    console.error("Failed to request mirror readiness", err);
+  });
+
   listen<MirrorRequestEvent>("mirror-started", ({ payload }) => {
-    if (pendingMirrorStart?.requestId === payload.requestId) {
-      const pending = pendingMirrorStart;
-      pendingMirrorStart = null;
-      pending.resolve();
-    }
+    settlePendingMirrorStart(payload.requestId);
     if (!mirrorRequests.isCurrent(payload.requestId)) {
       // Defense in depth for a start which completed after cancellation. Rust
       // request-checks this stop, so a newer capture cannot be affected.
@@ -407,11 +480,10 @@ function setupMirrorSync() {
   });
 
   listen<MirrorStoppedEvent>("mirror-stopped", ({ payload }) => {
-    const current = mirrorRequests.current();
-    const matches = payload.requestId === null ? current !== null : payload.requestId === current;
-    if (!matches || !current) return;
-    mirrorRequests.clear(current);
-    rejectPendingMirrorStart(current, "Mirror stopped before the start completed.");
+    if (!mirrorRequests.matchesStopped(payload.requestId)) return;
+    const requestId = payload.requestId!;
+    mirrorRequests.clear(requestId);
+    rejectPendingMirrorStart(requestId, "Mirror stopped before the start completed.");
     resetMirrorUI();
   });
 

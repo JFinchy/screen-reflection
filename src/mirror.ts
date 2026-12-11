@@ -144,20 +144,50 @@ async function handleStartRequest(payload: MirrorStartRequest) {
 let startQueue: Promise<void> = Promise.resolve();
 listen<MirrorStartRequest>("mirror-start", ({ payload }) => {
   // Invalidate old channel handlers and async draws immediately on delivery,
-  // before this request waits behind an older invoke in startQueue.
+  // before this request waits behind an older invoke in startQueue. Clearing
+  // the canvas prevents an explicit replacement from briefly revealing pixels
+  // painted by the previous request.
   requests.replace(payload.requestId);
   pending = null;
+  canvas.width = 1;
+  canvas.height = 1;
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, 1, 1);
   startQueue = startQueue
     .then(() => handleStartRequest(payload))
     .catch((err) => console.error("Unexpected mirror start failure", err));
 });
 
 listen<MirrorStoppedEvent>("mirror-stopped", ({ payload }) => {
-  const current = requests.current();
-  const invalidated = payload.requestId === null ? current !== null && requests.clear(current) : requests.clear(payload.requestId);
-  if (invalidated) pending = null;
+  if (!requests.matchesStopped(payload.requestId)) return;
+  if (requests.clear(payload.requestId!)) pending = null;
 });
 
 listen<MirrorErrorEvent>("mirror-error", ({ payload }) => {
   if (requests.clear(payload.requestId)) pending = null;
 });
+
+// The hidden mirror window exists at launch, but its listeners are ready only
+// after this module executes. Repeat until acknowledged because the control
+// panel may not have registered its own listener for the very first event. A
+// later ready request restarts announcements if the control panel reloads.
+let readyAnnouncement: number | null = null;
+
+function announceMirrorReady() {
+  void emitTo("main", "mirror-ready").catch((err) => {
+    console.error("Failed to announce mirror readiness", err);
+  });
+}
+
+function startReadyAnnouncements() {
+  if (readyAnnouncement !== null) return;
+  announceMirrorReady();
+  readyAnnouncement = window.setInterval(announceMirrorReady, 500);
+}
+
+startReadyAnnouncements();
+listen("mirror-ready-ack", () => {
+  if (readyAnnouncement !== null) window.clearInterval(readyAnnouncement);
+  readyAnnouncement = null;
+});
+listen("mirror-ready-request", startReadyAnnouncements);
