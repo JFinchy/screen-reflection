@@ -105,6 +105,13 @@ npm run tauri build  # produce Screen Reflection.app and its .dmg
 Capture and encoding code is optimized in both development and release builds;
 use the release app for representative performance testing.
 
+For local permission testing, sign the app with a stable local code-signing
+identity from your keychain (for example, via a Tauri `--config` override that
+sets `bundle.macOS.signingIdentity`). Unsigned or ad-hoc rebuilds get a new
+binary hash each time, so macOS treats each one as a different app for Screen
+Recording permission and repeatedly prompts—or keeps an old enabled entry
+that does not apply. Do not commit a personal signing identity to the repo.
+
 The build lands in `src-tauri/target/release/bundle/macos/Screen Reflection.app`
 and `src-tauri/target/release/bundle/dmg/Screen Reflection_<version>_aarch64.dmg`.
 
