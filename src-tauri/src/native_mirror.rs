@@ -7,6 +7,7 @@ use objc2_av_foundation::{
 };
 use objc2_core_graphics::CGColor;
 use objc2_core_media::CMSampleBuffer as CoreMediaSampleBuffer;
+use objc2_quartz_core::{CAAutoresizingMask, CACurrentMediaTime};
 use screencapturekit::cm::{CMSampleBufferExt, CMSampleBufferSCExt, SCFrameStatus};
 use screencapturekit::prelude::{CMSampleBuffer, CMTime, PixelFormat};
 use std::cell::RefCell;
@@ -24,6 +25,12 @@ use tauri::{AppHandle, Manager};
 pub struct RendererAccess {
     renderer: NonNull<AVSampleBufferVideoRenderer>,
     accepting: bool,
+    /// Watchdog state: if no frame reaches the renderer shortly after the
+    /// stream starts, the native path is silently black and must fall back
+    /// to JPEG instead of dropping frames forever.
+    started_at: std::time::Instant,
+    frames_enqueued: u64,
+    frames_seen: u64,
 }
 
 // SAFETY: Apple specifically documents `AVSampleBufferDisplayLayer`'s
@@ -146,6 +153,9 @@ pub fn attach(
     let access = Arc::new(Mutex::new(RendererAccess {
         renderer: renderer_pointer,
         accepting: true,
+        started_at: std::time::Instant::now(),
+        frames_enqueued: 0,
+        frames_seen: 0,
     }));
 
     // SAFETY: This weak-linked NSString constant is read only after the macOS
@@ -172,6 +182,11 @@ pub fn attach(
     host.setWantsLayer(true);
     host.setLayer(Some(&layer));
     layer.setFrame(parent.bounds());
+    // The NSView autoresizes, but a custom backing layer needs its own mask
+    // or it can keep the attach-time (possibly stale/zero) frame on resize.
+    layer.setAutoresizingMask(
+        CAAutoresizingMask::LayerWidthSizable | CAAutoresizingMask::LayerHeightSizable,
+    );
 
     let backing_layer = host.layer();
     if backing_layer.as_ref().is_none_or(|attached| {
@@ -257,10 +272,16 @@ fn discard_partial_renderer(access: &Arc<Mutex<RendererAccess>>) {
     unsafe { access.renderer.as_ref().flush() };
 }
 
-/// Enqueue the original SCK sample without rewriting its timestamps or
-/// attachments. `Ok(())` includes intentional drops for idle, invalid,
-/// not-ready, inactive, or backpressured frames. `Err` requests a fresh JPEG
-/// session because the native path cannot safely render this session.
+/// How long the native path may go without enqueueing a single frame before
+/// it is treated as permanently black and restarted on the JPEG path.
+const FIRST_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Enqueue the original SCK sample's IOSurface pixels. The one deliberate
+/// rewrite is timing: ScreenCaptureKit presentation timestamps are not on the
+/// host/CACurrentMediaTime clock AVFoundation presents against, so each sample
+/// is retimed to "now" before enqueueing. `Ok(())` includes intentional drops
+/// for blank/suspended/invalid/backpressured frames. `Err` requests a fresh
+/// JPEG session because the native path cannot safely render this session.
 pub fn enqueue_sample(
     access: &Arc<Mutex<RendererAccess>>,
     sample: &CMSampleBuffer,
@@ -268,21 +289,61 @@ pub fn enqueue_sample(
     if !available!(macos = 14.0) {
         return Err("native renderer became unavailable on this OS".to_string());
     }
-    if !matches!(
-        sample.frame_status(),
-        Some(SCFrameStatus::Started | SCFrameStatus::Complete)
-    ) {
+
+    let mut access = lock_renderer(access);
+    if !access.accepting {
         return Ok(());
     }
-    // Invalid and not-yet-ready samples are normal transients, not evidence
-    // that the native renderer is incompatible with the stream.
-    if !sample.is_valid() || !sample.data_is_ready() {
-        return Ok(());
+    access.frames_seen += 1;
+
+    // Watchdog: never sit on a black layer forever. If nothing has been
+    // enqueued shortly after attach (stream starts immediately after), this
+    // path is broken for this session regardless of the drop reason.
+    if access.frames_enqueued == 0
+        && access.started_at.elapsed() > FIRST_FRAME_TIMEOUT
+    {
+        return Err(format!(
+            "native renderer received no presentable frame within {FIRST_FRAME_TIMEOUT:?} \
+             (seen={}, last_status={:?}, valid={}, data_ready={})",
+            access.frames_seen,
+            sample.frame_status(),
+            sample.is_valid(),
+            sample.data_is_ready(),
+        ));
     }
 
-    let pixel_buffer = sample
-        .image_buffer()
-        .ok_or("content-bearing sample has no image buffer")?;
+    // Blank/suspended/stopped samples carry no new pixels. Idle samples are
+    // only useful before the first frame (they may still carry the initial
+    // image); after a frame has been enqueued they have nothing new to show.
+    match sample.frame_status() {
+        Some(SCFrameStatus::Blank | SCFrameStatus::Suspended | SCFrameStatus::Stopped) => {
+            return Ok(());
+        }
+        Some(SCFrameStatus::Idle) if access.frames_enqueued > 0 => return Ok(()),
+        _ => {}
+    }
+    if !sample.is_valid() {
+        return Ok(());
+    }
+    if !sample.data_is_ready() {
+        // SCK sometimes delivers a buffer before its data is marked ready;
+        // asking for readiness here is cheaper than losing the first frame.
+        let _ = sample.make_data_ready();
+        if !sample.data_is_ready() {
+            return Ok(());
+        }
+    }
+
+    let Some(pixel_buffer) = sample.image_buffer() else {
+        // A content-bearing status without pixels is incompatible, but an
+        // imageless idle/early sample after a successful frame is harmless.
+        if access.frames_enqueued > 0
+            || matches!(sample.frame_status(), Some(SCFrameStatus::Idle))
+        {
+            return Ok(());
+        }
+        return Err("content-bearing sample has no image buffer".to_string());
+    };
     let actual_format = PixelFormat::from(pixel_buffer.pixel_format());
     if actual_format != PixelFormat::BGRA {
         return Err(format!(
@@ -292,17 +353,18 @@ pub fn enqueue_sample(
     if !pixel_buffer.is_backed_by_io_surface() {
         return Err("native renderer requires an IOSurface-backed image buffer".to_string());
     }
-    let output_pts = sample.output_presentation_timestamp();
-    if !usable_output_presentation_timestamp(&output_pts) {
-        return Err(format!(
-            "native renderer received an unusable output presentation timestamp: {output_pts:?}"
-        ));
-    }
 
-    let mut access = lock_renderer(access);
-    if !access.accepting {
-        return Ok(());
+    // Retime to the host media clock. Without this the renderer interprets
+    // SCK's timestamps against CACurrentMediaTime and can queue every frame
+    // in the far past/future, leaving the layer permanently black.
+    let original_pts = sample.output_presentation_timestamp();
+    let now = host_media_time();
+    if !usable_output_presentation_timestamp(&now) {
+        return Err("could not build a usable host presentation timestamp".to_string());
     }
+    sample
+        .set_output_presentation_timestamp(now)
+        .map_err(|status| format!("failed to retime sample for native renderer: OSStatus {status}"))?;
     // SAFETY: The main-thread owner keeps this renderer retained until it has
     // cleared accepting, stopped SCK, and acquired this mutex for its flush.
     // Holding the mutex and observing accepting therefore guarantees a live
@@ -333,8 +395,11 @@ pub fn enqueue_sample(
     }
     // SAFETY: Same renderer lifetime and background-renderer invariants.
     if unsafe { renderer.requiresFlushToResumeDecoding() } {
-        access.accepting = false;
-        return Err("AVSampleBufferVideoRenderer requires a flush to resume".to_string());
+        // Documented remedy: flush (resets status to Unknown) and continue
+        // with the next frame instead of tearing the session down.
+        // SAFETY: Same invariants as enqueue below.
+        unsafe { renderer.flush() };
+        return Ok(());
     }
     // SAFETY: Same renderer lifetime and background-renderer invariants.
     if !unsafe { renderer.isReadyForMoreMediaData() } {
@@ -353,27 +418,73 @@ pub fn enqueue_sample(
     // SAFETY: The renderer is live and mutex-protected as described above, and
     // Apple explicitly supports background enqueueing through this object.
     unsafe { renderer.enqueueSampleBuffer(core_media_sample) };
+    access.frames_enqueued += 1;
+    if access.frames_seen <= 3 || access.frames_enqueued == 1 {
+        eprintln!(
+            "native mirror: enqueued frame #{} status={:?} original_pts={:?} retimed_to={:.3}s host_now={:.3}s ready_after={}",
+            access.frames_enqueued,
+            sample.frame_status(),
+            original_pts,
+            now.as_seconds().unwrap_or(f64::NAN),
+            CACurrentMediaTime(),
+            // SAFETY: Same renderer lifetime/threading invariants.
+            unsafe { renderer.isReadyForMoreMediaData() },
+        );
+    }
     Ok(())
 }
 
 fn usable_output_presentation_timestamp(time: &CMTime) -> bool {
-    time.is_valid()
-        && !time.is_indefinite()
-        && !time.is_positive_infinity()
-        && !time.is_negative_infinity()
-        && time.timescale > 0
+    // Check CoreMedia's actual flag bits directly instead of apple-cf's
+    // `is_indefinite()`: it tests bit 0x2, which is HasBeenRounded, so it
+    // rejects ordinary rounded timestamps. Implied-value flags are
+    // PositiveInfinity (0x4), NegativeInfinity (0x8), and Indefinite (0x10).
+    time.flags & 0x1 != 0 && time.flags & 0x1c == 0 && time.timescale > 0
+}
+
+/// Current host media time—the clock `AVSampleBufferVideoRenderer` presents
+/// against when no custom control timebase is installed.
+fn host_media_time() -> CMTime {
+    // Microsecond timescale is far more precision than frame timing needs.
+    CMTime::from_seconds(CACurrentMediaTime(), 1_000_000)
+}
+
+/// Re-assert the display layer's frame from its host view's bounds. Called
+/// after the mirror window is shown/resized so a custom backing layer cannot
+/// keep an attach-time frame.
+pub fn sync_layer_frame(mtm: MainThreadMarker, generation: u64) {
+    let _ = mtm;
+    if !available!(macos = 14.0) {
+        return;
+    }
+    NATIVE_MIRROR.with(|slot| {
+        let slot = slot.borrow();
+        if let Some(native) = slot.as_ref() {
+            if native.generation == generation {
+                let bounds = native.host.bounds();
+                native._layer.setFrame(bounds);
+            }
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::usable_output_presentation_timestamp;
+    use super::{host_media_time, usable_output_presentation_timestamp};
     use screencapturekit::prelude::CMTime;
 
     #[test]
     fn output_timestamp_must_be_finite_valid_and_have_a_timescale() {
         assert!(usable_output_presentation_timestamp(&CMTime::new(15, 15)));
         assert!(!usable_output_presentation_timestamp(&CMTime::INVALID));
-        assert!(!usable_output_presentation_timestamp(&CMTime::indefinite()));
+        // Real CoreMedia indefinite: Valid | Indefinite (0x1 | 0x10). (apple-cf's
+        // `CMTime::indefinite()` sets bit 0x2 instead—see the validator comment.)
+        assert!(!usable_output_presentation_timestamp(&CMTime {
+            value: 0,
+            timescale: 1,
+            flags: 0x11,
+            epoch: 0,
+        }));
         assert!(!usable_output_presentation_timestamp(
             &CMTime::positive_infinity()
         ));
@@ -381,5 +492,18 @@ mod tests {
             &CMTime::negative_infinity()
         ));
         assert!(!usable_output_presentation_timestamp(&CMTime::new(15, 0)));
+    }
+
+    #[test]
+    fn host_media_time_is_usable() {
+        let time = host_media_time();
+        assert!(
+            usable_output_presentation_timestamp(&time),
+            "host media time not usable: {time:?} valid={} indefinite={} pos_inf={} neg_inf={}",
+            time.is_valid(),
+            time.is_indefinite(),
+            time.is_positive_infinity(),
+            time.is_negative_infinity(),
+        );
     }
 }

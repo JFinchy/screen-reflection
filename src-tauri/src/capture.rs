@@ -566,6 +566,8 @@ fn start_fresh_capture(
             let _ = mirror.show();
             let _ = mirror.set_focus();
         }
+        // The native layer was framed at attach time, before this resize/show.
+        native_mirror::sync_layer_frame(mtm, generation);
     }
 
     Ok(())
@@ -851,6 +853,7 @@ pub fn update_mirror_region(
         if let Some(mirror) = app.get_webview_window("mirror") {
             let _ = mirror.set_size(LogicalSize::new(width, height));
         }
+        native_mirror::sync_layer_frame(_mtm, generation);
     }
     Ok(())
 }
