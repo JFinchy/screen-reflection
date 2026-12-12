@@ -31,6 +31,7 @@ pub struct RendererAccess {
     started_at: std::time::Instant,
     frames_enqueued: u64,
     frames_seen: u64,
+    retime_failures: u32,
 }
 
 // SAFETY: Apple specifically documents `AVSampleBufferDisplayLayer`'s
@@ -156,6 +157,7 @@ pub fn attach(
         started_at: std::time::Instant::now(),
         frames_enqueued: 0,
         frames_seen: 0,
+        retime_failures: 0,
     }));
 
     // SAFETY: This weak-linked NSString constant is read only after the macOS
@@ -274,7 +276,38 @@ fn discard_partial_renderer(access: &Arc<Mutex<RendererAccess>>) {
 
 /// How long the native path may go without enqueueing a single frame before
 /// it is treated as permanently black and restarted on the JPEG path.
-const FIRST_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const FIRST_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Anchor the first-frame watchdog clock at actual stream start (called just
+/// before `start_capture`), not at renderer attach time.
+pub fn note_stream_started(access: &Arc<Mutex<RendererAccess>>) {
+    let mut access = lock_renderer(access);
+    access.started_at = std::time::Instant::now();
+    access.frames_enqueued = 0;
+    access.frames_seen = 0;
+    access.retime_failures = 0;
+}
+
+/// True when the session is still accepting frames but none has been
+/// enqueued within the timeout—used by both the in-callback check and the
+/// timer-based watchdog (which also covers a stream that delivers nothing).
+pub fn watchdog_expired(access: &Arc<Mutex<RendererAccess>>) -> bool {
+    let access = lock_renderer(access);
+    access.accepting
+        && access.frames_enqueued == 0
+        && access.started_at.elapsed() > FIRST_FRAME_TIMEOUT
+}
+
+fn enqueued_count(access: &Arc<Mutex<RendererAccess>>) -> u64 {
+    lock_renderer(access).frames_enqueued
+}
+
+/// Returns true when retime failures are persistent enough to be fatal.
+fn record_retime_failure(access: &Arc<Mutex<RendererAccess>>) -> bool {
+    let mut access = lock_renderer(access);
+    access.retime_failures += 1;
+    access.retime_failures >= 5
+}
 
 /// Enqueue the original SCK sample's IOSurface pixels. The one deliberate
 /// rewrite is timing: ScreenCaptureKit presentation timestamps are not on the
@@ -290,28 +323,8 @@ pub fn enqueue_sample(
         return Err("native renderer became unavailable on this OS".to_string());
     }
 
-    let mut access = lock_renderer(access);
-    if !access.accepting {
-        return Ok(());
-    }
-    access.frames_seen += 1;
-
-    // Watchdog: never sit on a black layer forever. If nothing has been
-    // enqueued shortly after attach (stream starts immediately after), this
-    // path is broken for this session regardless of the drop reason.
-    if access.frames_enqueued == 0
-        && access.started_at.elapsed() > FIRST_FRAME_TIMEOUT
-    {
-        return Err(format!(
-            "native renderer received no presentable frame within {FIRST_FRAME_TIMEOUT:?} \
-             (seen={}, last_status={:?}, valid={}, data_ready={})",
-            access.frames_seen,
-            sample.frame_status(),
-            sample.is_valid(),
-            sample.data_is_ready(),
-        ));
-    }
-
+    // Validation runs before the renderer lock: make_data_ready can block on
+    // the producer, and holding the lock across it would stall teardown.
     // Blank/suspended/stopped samples carry no new pixels. Idle samples are
     // only useful before the first frame (they may still carry the initial
     // image); after a frame has been enqueued they have nothing new to show.
@@ -319,7 +332,7 @@ pub fn enqueue_sample(
         Some(SCFrameStatus::Blank | SCFrameStatus::Suspended | SCFrameStatus::Stopped) => {
             return Ok(());
         }
-        Some(SCFrameStatus::Idle) if access.frames_enqueued > 0 => return Ok(()),
+        Some(SCFrameStatus::Idle) if enqueued_count(access) > 0 => return Ok(()),
         _ => {}
     }
     if !sample.is_valid() {
@@ -335,11 +348,10 @@ pub fn enqueue_sample(
     }
 
     let Some(pixel_buffer) = sample.image_buffer() else {
-        // A content-bearing status without pixels is incompatible, but an
-        // imageless idle/early sample after a successful frame is harmless.
-        if access.frames_enqueued > 0
-            || matches!(sample.frame_status(), Some(SCFrameStatus::Idle))
-        {
+        // Only idle samples may legitimately lack pixels. Any other status
+        // arriving without an image buffer means the stream changed under us;
+        // fall back rather than freezing on the last frame.
+        if matches!(sample.frame_status(), Some(SCFrameStatus::Idle)) {
             return Ok(());
         }
         return Err("content-bearing sample has no image buffer".to_string());
@@ -362,15 +374,48 @@ pub fn enqueue_sample(
     if !usable_output_presentation_timestamp(&now) {
         return Err("could not build a usable host presentation timestamp".to_string());
     }
-    sample
-        .set_output_presentation_timestamp(now)
-        .map_err(|status| format!("failed to retime sample for native renderer: OSStatus {status}"))?;
+    if let Err(status) = sample.set_output_presentation_timestamp(now) {
+        // A single retime failure drops one frame; only persistent failures
+        // are session-fatal.
+        if record_retime_failure(access) {
+            return Err(format!(
+                "failed to retime sample for native renderer repeatedly: OSStatus {status}"
+            ));
+        }
+        return Ok(());
+    }
+
+    let mut access = lock_renderer(access);
+    if !access.accepting {
+        return Ok(());
+    }
+    access.frames_seen += 1;
+    access.retime_failures = 0;
+    // In-callback watchdog, evaluated only for candidate frames that passed
+    // validation. (The timer-based watchdog in capture.rs covers the case
+    // where no callbacks arrive at all.)
+    if access.frames_enqueued == 0 && access.started_at.elapsed() > FIRST_FRAME_TIMEOUT {
+        return Err(format!(
+            "native renderer received no presentable frame within {FIRST_FRAME_TIMEOUT:?} \
+             (seen={}, status={:?})",
+            access.frames_seen,
+            sample.frame_status(),
+        ));
+    }
     // SAFETY: The main-thread owner keeps this renderer retained until it has
     // cleared accepting, stopped SCK, and acquired this mutex for its flush.
     // Holding the mutex and observing accepting therefore guarantees a live
     // renderer for every call below. No view or layer is dereferenced here.
     let renderer = unsafe { access.renderer.as_ref() };
 
+    // SAFETY: Same renderer lifetime and background-renderer invariants.
+    // Check this first: the documented trigger sets requiresFlush together
+    // with Failed status, and the remedy is flush-and-continue, not teardown.
+    if unsafe { renderer.requiresFlushToResumeDecoding() } {
+        // SAFETY: Same invariants as enqueue below.
+        unsafe { renderer.flush() };
+        return Ok(());
+    }
     // SAFETY: `renderer` is live and exclusively accessed through this mutex;
     // Apple permits this renderer API on the SCK background output queue.
     let status = unsafe { renderer.status() };
@@ -394,14 +439,6 @@ pub fn enqueue_sample(
         ));
     }
     // SAFETY: Same renderer lifetime and background-renderer invariants.
-    if unsafe { renderer.requiresFlushToResumeDecoding() } {
-        // Documented remedy: flush (resets status to Unknown) and continue
-        // with the next frame instead of tearing the session down.
-        // SAFETY: Same invariants as enqueue below.
-        unsafe { renderer.flush() };
-        return Ok(());
-    }
-    // SAFETY: Same renderer lifetime and background-renderer invariants.
     if !unsafe { renderer.isReadyForMoreMediaData() } {
         // Live preview policy: drop this frame rather than retaining a pending
         // sample or allowing AVFoundation's queue to add latency.
@@ -419,16 +456,22 @@ pub fn enqueue_sample(
     // Apple explicitly supports background enqueueing through this object.
     unsafe { renderer.enqueueSampleBuffer(core_media_sample) };
     access.frames_enqueued += 1;
-    if access.frames_seen <= 3 || access.frames_enqueued == 1 {
+    let enqueued = access.frames_enqueued;
+    let seen = access.frames_seen;
+    // SAFETY: Same renderer lifetime/threading invariants.
+    let ready_after = unsafe { renderer.isReadyForMoreMediaData() };
+    // Release the lock before logging so a blocking stderr pipe cannot stall
+    // renderer teardown.
+    drop(access);
+    if seen <= 3 || enqueued == 1 {
         eprintln!(
             "native mirror: enqueued frame #{} status={:?} original_pts={:?} retimed_to={:.3}s host_now={:.3}s ready_after={}",
-            access.frames_enqueued,
+            enqueued,
             sample.frame_status(),
             original_pts,
             now.as_seconds().unwrap_or(f64::NAN),
             CACurrentMediaTime(),
-            // SAFETY: Same renderer lifetime/threading invariants.
-            unsafe { renderer.isReadyForMoreMediaData() },
+            ready_after,
         );
     }
     Ok(())
@@ -454,18 +497,22 @@ fn host_media_time() -> CMTime {
 /// keep an attach-time frame.
 pub fn sync_layer_frame(mtm: MainThreadMarker, generation: u64) {
     let _ = mtm;
-    if !available!(macos = 14.0) {
+    if MainThreadMarker::new().is_none() || !available!(macos = 14.0) {
         return;
     }
-    NATIVE_MIRROR.with(|slot| {
+    // Clone the retained handles and drop the thread-local borrow before any
+    // AppKit calls, so a reentrant layout callback cannot panic on RefCell.
+    let handles = NATIVE_MIRROR.with(|slot| {
         let slot = slot.borrow();
-        if let Some(native) = slot.as_ref() {
-            if native.generation == generation {
-                let bounds = native.host.bounds();
-                native._layer.setFrame(bounds);
-            }
-        }
+        slot.as_ref().and_then(|native| {
+            (native.generation == generation)
+                .then(|| (native.host.clone(), native._layer.clone()))
+        })
     });
+    if let Some((host, layer)) = handles {
+        let bounds = host.bounds();
+        layer.setFrame(bounds);
+    }
 }
 
 #[cfg(test)]

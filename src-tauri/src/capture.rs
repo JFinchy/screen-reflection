@@ -501,6 +501,10 @@ fn start_fresh_capture(
         return Err("ScreenCaptureKit rejected the mirror output handler".to_string());
     }
 
+    // Anchor the native first-frame watchdog at actual stream start.
+    if let Some(access) = &renderer_access {
+        native_mirror::note_stream_started(access);
+    }
     // Starting is blocking inside screencapturekit, but no CaptureState or
     // renderer mutex is held. Runtime fallback only schedules asynchronously,
     // so a native callback never waits for this main thread.
@@ -521,12 +525,26 @@ fn start_fresh_capture(
     // Publish only a completely started session. If a future re-entrant caller
     // invalidated this generation during startup, stop this stream outside the
     // lock rather than overwriting its newer session.
+    let mut watchdog_session: Option<(
+        Arc<Mutex<RendererAccess>>,
+        Arc<AtomicBool>,
+        Arc<AtomicBool>,
+    )> = None;
     let state = app.state::<CaptureState>();
     let mut inner = lock_capture_state(&state);
     if inner.generation == generation
         && inner.request_id.as_deref() == Some(request_id.as_str())
         && inner.session.is_none()
     {
+        if mode == SessionMode::Native {
+            watchdog_session = renderer_access.as_ref().map(|access| {
+                (
+                    Arc::clone(access),
+                    Arc::clone(&active),
+                    Arc::clone(&fallback_requested),
+                )
+            });
+        }
         inner.session = Some(CaptureSession {
             stream,
             frame_ack_listener,
@@ -568,6 +586,30 @@ fn start_fresh_capture(
         }
         // The native layer was framed at attach time, before this resize/show.
         native_mirror::sync_layer_frame(mtm, generation);
+    }
+
+    // Timer-based watchdog: covers a stream that delivers no callbacks at all
+    // (the in-callback check in enqueue_sample can never fire then). It only
+    // ever requests the generation-checked JPEG fallback.
+    if let Some((access, watchdog_active, watchdog_fallback)) = watchdog_session {
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(native_mirror::FIRST_FRAME_TIMEOUT + std::time::Duration::from_millis(500));
+            if watchdog_active.load(Ordering::Acquire)
+                && !watchdog_fallback.load(Ordering::Acquire)
+                && native_mirror::watchdog_expired(&access)
+            {
+                request_runtime_fallback(
+                    &handle,
+                    generation,
+                    &watchdog_active,
+                    &watchdog_fallback,
+                    &access,
+                    "native renderer produced no frame after stream start (timer watchdog)"
+                        .to_string(),
+                );
+            }
+        });
     }
 
     Ok(())
