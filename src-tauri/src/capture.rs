@@ -194,7 +194,9 @@ fn build_config(
         .with_fps(CAPTURE_FPS)
         // This is a live preview, not a recording. Buffering several frames
         // only adds latency when encoding or painting falls behind.
-        .with_queue_depth(1)
+        // NOTE: queueDepth(1) starved the stream after the first frame in
+        // testing (only one callback ever arrived); 8 is Apple's default.
+        .with_queue_depth(8)
 }
 
 fn encode_frame(sample: &CMSampleBuffer) -> Option<Vec<u8>> {
