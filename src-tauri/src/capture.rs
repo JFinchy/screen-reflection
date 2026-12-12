@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tauri::ipc::{Channel, Response};
 use tauri::{AppHandle, Emitter, EventId, Listener, LogicalSize, Manager};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct MirrorRegion {
     x: f64,
     y: f64,
@@ -192,10 +192,8 @@ fn build_config(
         .with_height(out_height)
         .with_pixel_format(PixelFormat::BGRA)
         .with_fps(CAPTURE_FPS)
-        // This is a live preview, not a recording. Buffering several frames
-        // only adds latency when encoding or painting falls behind.
-        // NOTE: queueDepth(1) starved the stream after the first frame in
-        // testing (only one callback ever arrived); 8 is Apple's default.
+        // Apple's default (8). Explicit queueing matters: depth 1 starved
+        // delivery in testing, and consumers drop rather than backlog.
         .with_queue_depth(8)
 }
 
@@ -846,7 +844,7 @@ pub fn update_mirror_region(
     height: f64,
     scale_factor: f64,
 ) -> Result<(), String> {
-    let _mtm = main_thread_marker()?;
+    let mtm = main_thread_marker()?;
     let region = MirrorRegion {
         x,
         y,
@@ -854,7 +852,7 @@ pub fn update_mirror_region(
         height,
         scale_factor,
     };
-    let (stream, generation) = {
+    let (generation, latest_applied_region, channel, mode) = {
         let state = app.state::<CaptureState>();
         let inner = lock_capture_state(&state);
         let Some(session) = inner.session.as_ref().filter(|session| {
@@ -863,43 +861,43 @@ pub fn update_mirror_region(
         }) else {
             return Ok(());
         };
-        (session.stream.clone(), session.generation)
+        (
+            session.generation,
+            session.latest_applied_region,
+            session.channel.clone(),
+            session.mode,
+        )
     };
 
-    let display = find_display(x, y)?;
-    let config = build_config(&display, x, y, width, height, scale_factor);
-    // No CaptureState lock is held during this blocking SCK operation, and a
-    // routine region change never flushes the native renderer.
-    stream
-        .update_configuration(&config)
-        .map_err(|e| e.to_string())?;
-
-    let is_current = {
-        let state = app.state::<CaptureState>();
-        let mut inner = lock_capture_state(&state);
-        if inner.generation == generation
-            && inner.request_id.as_deref() == Some(request_id.as_str())
-            && inner.session.as_ref().is_some_and(|session| {
-                session.generation == generation && session.request_id == request_id
-            })
-        {
-            // Only a successfully applied region may be used by a later native
-            // -> JPEG runtime restart.
-            if let Some(session) = inner.session.as_mut() {
-                session.latest_applied_region = region;
-            }
-            true
-        } else {
-            false
-        }
-    };
-    if is_current {
+    // ScreenCaptureKit's update_configuration stalled frame delivery in
+    // testing (callbacks stopped after a few frames), including for the
+    // unchanged-region reconcile issued right after start. So: near-identical
+    // regions (rounding jitter from guide reads) are a no-op beyond window
+    // sync, and real changes restart the stream session instead.
+    let near_identical = (region.x - latest_applied_region.x).abs() <= 2.0
+        && (region.y - latest_applied_region.y).abs() <= 2.0
+        && (region.width - latest_applied_region.width).abs() <= 2.0
+        && (region.height - latest_applied_region.height).abs() <= 2.0
+        && region.scale_factor == latest_applied_region.scale_factor;
+    if near_identical {
         if let Some(mirror) = app.get_webview_window("mirror") {
             let _ = mirror.set_size(LogicalSize::new(width, height));
         }
-        native_mirror::sync_layer_frame(_mtm, generation);
+        native_mirror::sync_layer_frame(mtm, generation);
+        return Ok(());
     }
-    Ok(())
+
+    let prepared = PreparedCapture::new(region)?;
+    let invalidated = invalidate_session(&app, Some(request_id.clone()));
+    let Some(previous) = invalidated.previous else {
+        return Ok(());
+    };
+    teardown_session(&app, mtm, previous)?;
+    let preference = match mode {
+        SessionMode::Native => NativePreference::Auto,
+        SessionMode::Jpeg => NativePreference::ForceJpeg,
+    };
+    start_fresh_capture(&app, channel, request_id, region, preference, prepared, mtm)
 }
 
 #[tauri::command]

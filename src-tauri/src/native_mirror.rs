@@ -369,7 +369,6 @@ pub fn enqueue_sample(
     // Retime to the host media clock. Without this the renderer interprets
     // SCK's timestamps against CACurrentMediaTime and can queue every frame
     // in the far past/future, leaving the layer permanently black.
-    let original_pts = sample.output_presentation_timestamp();
     let now = host_media_time();
     if !usable_output_presentation_timestamp(&now) {
         return Err("could not build a usable host presentation timestamp".to_string());
@@ -384,6 +383,7 @@ pub fn enqueue_sample(
         }
         return Ok(());
     }
+    mark_display_immediately(sample);
 
     let mut access = lock_renderer(access);
     if !access.accepting {
@@ -456,25 +456,50 @@ pub fn enqueue_sample(
     // Apple explicitly supports background enqueueing through this object.
     unsafe { renderer.enqueueSampleBuffer(core_media_sample) };
     access.frames_enqueued += 1;
-    let enqueued = access.frames_enqueued;
-    let seen = access.frames_seen;
-    // SAFETY: Same renderer lifetime/threading invariants.
-    let ready_after = unsafe { renderer.isReadyForMoreMediaData() };
-    // Release the lock before logging so a blocking stderr pipe cannot stall
-    // renderer teardown.
-    drop(access);
-    if seen <= 3 || enqueued == 1 {
-        eprintln!(
-            "native mirror: enqueued frame #{} status={:?} original_pts={:?} retimed_to={:.3}s host_now={:.3}s ready_after={}",
-            enqueued,
-            sample.frame_status(),
-            original_pts,
-            now.as_seconds().unwrap_or(f64::NAN),
-            CACurrentMediaTime(),
-            ready_after,
+    Ok(())
+}
+
+/// Mark the sample for immediate display. For a live preview this is the
+/// right presentation policy: the newest frame replaces queued ones
+/// regardless of timestamps, and replaced sample buffers (and their
+/// IOSurfaces) are released promptly instead of being held by the renderer
+/// queue—holding them can starve ScreenCaptureKit's surface pool and stall
+/// the stream after a few frames. Per CoreMedia docs this attachment must be
+/// set via the sample attachments array + CFDictionarySetValue.
+fn mark_display_immediately(sample: &CMSampleBuffer) {
+    unsafe {
+        extern "C" {
+            fn CMSampleBufferGetSampleAttachmentsArray(
+                sbuf: *const std::ffi::c_void,
+                create_if_necessary: bool,
+            ) -> *const std::ffi::c_void;
+            fn CFArrayGetValueAtIndex(
+                array: *const std::ffi::c_void,
+                idx: isize,
+            ) -> *const std::ffi::c_void;
+            fn CFDictionarySetValue(
+                dict: *mut std::ffi::c_void,
+                key: *const std::ffi::c_void,
+                value: *const std::ffi::c_void,
+            );
+            static kCMSampleAttachmentKey_DisplayImmediately: *const std::ffi::c_void;
+            static kCFBooleanTrue: *const std::ffi::c_void;
+        }
+        let sbuf = sample.as_ptr().cast::<std::ffi::c_void>();
+        let attachments = CMSampleBufferGetSampleAttachmentsArray(sbuf, true);
+        if attachments.is_null() {
+            return;
+        }
+        let dict = CFArrayGetValueAtIndex(attachments, 0).cast_mut();
+        if dict.is_null() {
+            return;
+        }
+        CFDictionarySetValue(
+            dict,
+            kCMSampleAttachmentKey_DisplayImmediately,
+            kCFBooleanTrue,
         );
     }
-    Ok(())
 }
 
 fn usable_output_presentation_timestamp(time: &CMTime) -> bool {
