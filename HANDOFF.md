@@ -1,7 +1,7 @@
 # Handoff: Screen Reflection — native mirror work
 
 **Audience:** a fresh reviewer/implementer agent (originally prepared for a Gemini agent).
-**Repo:** `JFinchy/screen-reflection`, branch `turbot` (8 commits ahead of `origin/turbot`, working tree should be clean at `b44dd36` plus this file).
+**Repo:** `JFinchy/screen-reflection`, branch `turbot` (9 commits ahead of `origin/turbot`, working tree should be clean at `073af3d` plus this file's latest update).
 **Machine context:** macOS 26.2, Apple Silicon, Command Line Tools only (no full Xcode), 3600×2338 @2x primary display.
 
 ---
@@ -17,6 +17,21 @@ Core features:
 3. **Snap to Frame / Fit Guide to App** — resize a target app's window to match the guide, or vice versa (Accessibility/AppleScript based).
 
 **The user's quality bar:** the mirrored share must feel *seamless* — smooth motion, low latency, no stutter, no freeze, no black frames. The original implementation (below) stuttered badly ("the screen would stutter out of control"), which is what kicked off this entire body of work.
+
+### Ultimate goal: emulate Zoom's "share a portion of your screen" — inside Slack
+
+Zoom's portion-share captures the region internally and encodes it straight into the call's video track. There is no intermediate window. The end goal here is the same user experience *inside Slack*, which exposes no region-share API — so any implementation is emulating that architecture from the outside.
+
+The current implementation emulates it with a **mirror window**: capture the region, display it in a window, and let Slack's normal window-share capture that window. That works today with no special entitlements, but it is structurally different from Zoom's approach, with known costs:
+
+- **Self-capture recursion** — if the mirror window overlaps the guide, it captures itself, producing nested/multiple renderings of the replay (user-reported; see §6.1).
+- **Occlusion fragility** — frame presentation can stall when the mirror window is covered by other windows (observed during testing, entangled with the bugs in §5).
+- **Double encode** — we capture, then Slack captures our window and encodes again: stacked latency/CPU.
+- **Window-management UX** — the user must place/keep visible a window whose only job is to be captured.
+
+The leading alternative to evaluate is a **virtual camera** (macOS Camera Extension, the modern successor to DAL plug-ins, as used by OBS Virtual Camera): the app registers a virtual webcam fed by ScreenCaptureKit frames, and the user selects it in Slack Huddle's camera picker. That eliminates recursion, occlusion, and double-encode in one stroke and is the closest analogue to Zoom's internal pipeline. Costs: system-extension deployment, entitlements, signing/notarization, and a user approval step in System Settings. A **virtual display** (DeskPad-style, private `CGVirtualDisplay` APIs; Slack would share it as a screen) is a third option to weigh.
+
+**Open architectural question for the reviewer (§7):** is the mirror window the right long-term emulation of Zoom portion-share for Slack, or should this move to a virtual camera (or virtual display)? The current mirror approach is the pragmatic v1; the virtual-camera route is the candidate end-state. A concrete recommendation with tradeoffs — not a rubber stamp — is explicitly requested.
 
 ---
 
@@ -114,6 +129,7 @@ Paste-ready prompt used for the handoff:
 > The current approach: ScreenCaptureKit (Rust crate 8.0.1) → BGRA IOSurface samples → retime + `DisplayImmediately` → `AVSampleBufferVideoRenderer` on a layer hosted above the Tauri WKWebView, 15 fps, queueDepth 8, JPEG/canvas fallback, session restart on region change. This was reached empirically after the original JPEG/base64 pipeline stuttered, through several live-debugged failures documented in `HANDOFF.md` §5.
 >
 > **Your job is not to rubber-stamp this. Critically evaluate whether we are taking the absolute best approach**, for example:
+> - **End-state architecture:** the ultimate goal is emulating Zoom's "share a portion of your screen" inside Slack (see `HANDOFF.md` §1). Is the mirror-window emulation the right long-term design, or should this become a **virtual camera** (macOS Camera Extension feeding Slack's camera picker, OBS-style) or a **virtual display**? Weigh recursion/self-capture, occlusion stalls, double-encode latency/CPU, window-management UX, entitlements/signing/notarization friction, and distribution to a non-technical user. Give a clear recommendation: keep mirror window, move to virtual camera, virtual display, or hybrid — and the first concrete prototype step.
 > - Is `AVSampleBufferDisplayLayer`/`AVSampleBufferVideoRenderer` the right display path, versus `CAMetalLayer` drawing IOSurfaces directly, versus letting ScreenCaptureKit present via a window-scoped filter, or another mechanism entirely?
 > - Is `SCStream` with display + `sourceRect` the right capture shape, versus window-filter capture, a virtual display, or a different capture API?
 > - Is Tauri/WKWebView hosting a native layer the right shell, versus a fully native AppKit/SwiftUI app or GPUI (considered and rejected earlier — challenge that rejection)?
