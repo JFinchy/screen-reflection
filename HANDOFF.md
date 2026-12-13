@@ -159,3 +159,14 @@ codesign --verify --deep --strict "src-tauri/target/release/bundle/macos/Screen 
 ```
 
 Notes: `scripts/find-identity` equivalent is `security find-identity -v -p codesigning`. After any unsigned rebuild, the grant must be reset (`tccutil reset ScreenCapture com.jacobfinch.screen-reflection`) and re-added for the exact binary launched. Launch the `/Applications` copy, not bare `target/` binaries, when testing permissions. stderr of a Finder-launched app goes nowhere — launch the bundled executable from a terminal with redirection when you need the app's `eprintln!` diagnostics.
+
+---
+
+## Appendix: external review (Gemini, 2026-12-13)
+
+Obtained via Gemini CLI (read-only/plan mode) against this handoff + `capture.rs`/`native_mirror.rs`. Key points:
+
+- **End-state recommendation: keep the mirror window, fix its flaws.** Rationale: Slack treats camera feeds differently from screen shares — webcam tracks are compressed harder, resolution-capped, and tuned for faces, which would likely make shared code/text blurry in a Huddle. The mirror window rides Slack's screen-share path, preserving text clarity, with public APIs and no system-extension distribution friction. Virtual display would match screen-share semantics without double-encode but leans on private `CGVirtualDisplay` APIs (fragility). *Verify the webcam-compression claim empirically before relying on it.*
+- **Recursive renderings — root cause & fix:** `PreparedCapture::new` builds the filter with `.with_excluding_windows(&[])`. Fix: fetch own-PID windows from `SCShareableContent` (`std::process::id()`) and pass them to `with_excluding_windows`, making the mirror/guide transparent to capture. Highest-ROI next fix.
+- **`update_configuration` stall revisited:** Gemini hypothesizes the stall is the renderer holding sample buffers/IOSurfaces, starving SCK's pool — and suggests testing `flush()` on the renderer immediately before `update_configuration` to force release, instead of (or before) the restart workaround. Worth an experiment; note our DisplayImmediately change already targets surface release, yet the stall reproduced around update calls.
+- **Occlusion stalls:** if the mirror window is fully occluded, CoreAnimation may pause the display layer's presentation loop (frozen for Slack viewers). Suggested investigation: whether a pure `CAMetalLayer` presenting IOSurfaces directly bypasses occlusion suspension.
