@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { emitTo, listen } from "@tauri-apps/api/event";
+import { emit, emitTo, listen } from "@tauri-apps/api/event";
 import { check as checkForUpdate, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import {
@@ -29,21 +29,43 @@ const displaySelect = document.getElementById("display") as HTMLSelectElement;
 const widthInput = document.getElementById("width") as HTMLInputElement;
 const heightInput = document.getElementById("height") as HTMLInputElement;
 const sizeBadge = document.getElementById("sizeBadge") as HTMLDivElement;
+const telemetryPx = document.getElementById("telemetryPx") as HTMLSpanElement;
+const telemetryBadge = document.getElementById("telemetryBadge") as HTMLSpanElement;
+const telemetryLabel = document.getElementById("telemetryLabel") as HTMLSpanElement;
+const preset720Btn = document.getElementById("preset720") as HTMLButtonElement;
+const preset1080Btn = document.getElementById("preset1080") as HTMLButtonElement;
+const preset4kBtn = document.getElementById("preset4k") as HTMLButtonElement;
 const aspectGroup = document.getElementById("aspect") as HTMLDivElement;
+const guideToggleBtn = document.getElementById("guideToggle") as HTMLButtonElement;
+const statusPill = document.getElementById("statusPill") as HTMLSpanElement;
+const statusText = document.getElementById("statusText") as HTMLSpanElement;
 const targetAppSelect = document.getElementById("targetApp") as HTMLSelectElement;
-const snapStatusEl = document.getElementById("snapStatus") as HTMLDivElement;
+const refreshAppsBtn = document.getElementById("refreshApps") as HTMLButtonElement;
+const snapLock = document.getElementById("snapLock") as HTMLSpanElement;
+const snapStatusEl = document.getElementById("snapStatus") as HTMLParagraphElement;
 const a11yBanner = document.getElementById("a11yBanner") as HTMLDivElement;
 const updateBanner = document.getElementById("updateBanner") as HTMLDivElement;
 const updateText = document.getElementById("updateText") as HTMLParagraphElement;
 const updateNowBtn = document.getElementById("updateNow") as HTMLButtonElement;
 const mirrorToggleBtn = document.getElementById("mirrorToggle") as HTMLButtonElement;
-const mirrorStatusEl = document.getElementById("mirrorStatus") as HTMLDivElement;
+const mirrorIcon = document.getElementById("mirrorIcon") as unknown as SVGElement;
+const mirrorLabel = document.getElementById("mirrorLabel") as HTMLSpanElement;
+const mirrorTimer = document.getElementById("mirrorTimer") as HTMLSpanElement;
+const mirrorStatusEl = document.getElementById("mirrorStatus") as HTMLParagraphElement;
 const screenRecordingBanner = document.getElementById("screenRecordingBanner") as HTMLDivElement;
+
+const IDLE_MIRROR_STATUS = 'Captures framed zone into "Screen Reflection"';
+const MIRROR_PLAY_ICON =
+  '<rect x="2" y="3" width="12" height="10" rx="2" stroke="currentColor" stroke-width="1.6" /><path d="M6.75 6.25 10.25 8l-3.5 1.75V6.25Z" fill="currentColor" />';
+const MIRROR_STOP_ICON =
+  '<rect x="3.5" y="3.5" width="9" height="9" rx="1.8" fill="currentColor" />';
 
 let pendingUpdate: Update | null = null;
 let isMirroring = false;
 let mirrorOperationInFlight = false;
 let mirrorRequestCounter = 0;
+let mirrorTimerInterval: number | null = null;
+let mirrorElapsedSecs = 0;
 const mirrorRequests = new MirrorRequestGate();
 let pendingMirrorStart: {
   requestId: string;
@@ -66,10 +88,10 @@ interface MirrorErrorEvent extends MirrorRequestEvent {
   message: string;
 }
 
-// Capture reconfiguration is expensive and asynchronous. Keep only the most
-// recent guide geometry and allow one request in flight instead of creating
-// an unbounded invoke backlog during a border drag.
-const MIRROR_REGION_UPDATE_MS = 50;
+// Capture reconfiguration is expensive and asynchronous. Wait for drag
+// settle (200ms trailing debounce) and allow one request in flight instead
+// of restarting SCK repeatedly mid-drag.
+const MIRROR_REGION_UPDATE_MS = 200;
 const MIRROR_REGION_MAX_RETRIES = 3;
 const MIRROR_START_TIMEOUT_MS = 10_000;
 const MIRROR_READY_TIMEOUT_MS = 3_000;
@@ -97,14 +119,40 @@ function scaleFactorForPoint(x: number, y: number): number {
   return currentDisplay()?.scaleFactor ?? 1;
 }
 
+function badgeStatusLabel(physicalW: number, physicalH: number, fallbackLabel: string): { cls: string; text: string } {
+  const cls = fallbackLabel.toLowerCase().replace(" ", "-");
+  if (cls === "too-small") return { cls, text: "Too small" };
+  if (cls === "oversized") return { cls, text: "Oversized" };
+  if (Math.abs(physicalW - 1280) <= 24 && Math.abs(physicalH - 720) <= 24) {
+    return { cls, text: "720p match" };
+  }
+  if (Math.abs(physicalW - 1920) <= 24 && Math.abs(physicalH - 1080) <= 24) {
+    return { cls, text: "1080p match" };
+  }
+  if (Math.abs(physicalW - 3840) <= 24 && Math.abs(physicalH - 2160) <= 24) {
+    return { cls, text: "4K match" };
+  }
+  return { cls, text: "Sharp" };
+}
+
 function updateBadge() {
   const d = currentDisplay();
   if (!d) return;
   const w = Number(widthInput.value);
   const h = Number(heightInput.value);
-  const badge = classifySize(w * d.scaleFactor, h * d.scaleFactor);
-  sizeBadge.textContent = `${badge.label} — ${badge.detail}`;
-  sizeBadge.className = `badge ${badge.label.toLowerCase().replace(" ", "-")}`;
+  const pxW = Math.round(w * d.scaleFactor);
+  const pxH = Math.round(h * d.scaleFactor);
+  const badge = classifySize(pxW, pxH);
+  const status = badgeStatusLabel(pxW, pxH, badge.label);
+
+  telemetryPx.textContent = `${pxW} × ${pxH} px`;
+  telemetryBadge.className = `telemetry-badge ${status.cls}`;
+  telemetryLabel.textContent = status.text;
+  sizeBadge.title = `${badge.label} — ${badge.detail}`;
+
+  preset720Btn.classList.toggle("active", Math.abs(pxW - 1280) <= 8 && Math.abs(pxH - 720) <= 8);
+  preset1080Btn.classList.toggle("active", Math.abs(pxW - 1920) <= 8 && Math.abs(pxH - 1080) <= 8);
+  preset4kBtn.classList.toggle("active", Math.abs(pxW - 3840) <= 8 && Math.abs(pxH - 2160) <= 8);
 }
 
 async function loadMonitors() {
@@ -159,14 +207,25 @@ function centeredFrameRect(): FrameRect | null {
   return { width, height, x: Math.round(x), y: Math.round(y) };
 }
 
+function setGuideToggleUI(shown: boolean) {
+  guideToggleBtn.setAttribute("aria-pressed", String(shown));
+}
+
 async function showGuide() {
   const frame = centeredFrameRect();
   if (!frame) return;
   await showFrame(frame);
+  setGuideToggleUI(true);
 }
 
 async function hideGuide() {
   await hideFrame();
+  setGuideToggleUI(false);
+}
+
+async function toggleGuide() {
+  if (await isFrameVisible()) await hideGuide();
+  else await showGuide();
 }
 
 // Once the guide is on screen, keep it in sync as size/aspect/display change
@@ -191,11 +250,17 @@ async function updateGuideLive() {
 }
 
 function scheduleMirrorRegionFlush(delay = MIRROR_REGION_UPDATE_MS) {
-  if (mirrorRegionTimer !== null) return;
+  if (mirrorRegionTimer !== null) {
+    window.clearTimeout(mirrorRegionTimer);
+  }
   mirrorRegionTimer = window.setTimeout(() => {
     mirrorRegionTimer = null;
     void flushMirrorRegionUpdate();
   }, delay);
+}
+
+function logDiag(level: "INFO" | "WARN" | "ERROR", message: string) {
+  void invoke("log_frontend", { level, message }).catch(() => {});
 }
 
 async function flushMirrorRegionUpdate() {
@@ -212,6 +277,7 @@ async function flushMirrorRegionUpdate() {
     }
   } catch (err) {
     console.error("Failed to update mirror region", err);
+    logDiag("WARN", `main: update_mirror_region failed req=${region.requestId}: ${errorMessage(err)}`);
     if (!mirrorRequests.isCurrent(region.requestId)) return;
 
     // A newer coalesced region supersedes this failure and gets its own bounded
@@ -278,6 +344,7 @@ function setupTraySync() {
 async function checkA11y() {
   const ok = await invoke<boolean>("check_accessibility_permission");
   a11yBanner.hidden = ok;
+  snapLock.hidden = ok;
 }
 
 async function checkScreenRecording(): Promise<boolean> {
@@ -290,10 +357,41 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+function formatTimer(secs: number): string {
+  const m = String(Math.floor(secs / 60)).padStart(2, "0");
+  const s = String(secs % 60).padStart(2, "0");
+  return `${m}:${s}`;
+}
+
+function syncMirrorUI(live: boolean) {
+  statusPill.classList.toggle("live", live);
+  statusText.textContent = live ? "Live" : "Ready";
+  mirrorToggleBtn.classList.toggle("live", live);
+  if (!mirrorOperationInFlight) {
+    mirrorLabel.textContent = live ? "Stop Mirroring" : "Start Mirroring";
+  }
+  mirrorIcon.innerHTML = live ? MIRROR_STOP_ICON : MIRROR_PLAY_ICON;
+  mirrorTimer.hidden = !live;
+
+  if (mirrorTimerInterval !== null) {
+    window.clearInterval(mirrorTimerInterval);
+    mirrorTimerInterval = null;
+  }
+  mirrorElapsedSecs = 0;
+  mirrorTimer.textContent = "00:00";
+  if (live) {
+    mirrorTimerInterval = window.setInterval(() => {
+      mirrorElapsedSecs += 1;
+      mirrorTimer.textContent = formatTimer(mirrorElapsedSecs);
+    }, 1000);
+  }
+  void emit("mirror-state-changed", { mirroring: live }).catch(() => {});
+}
+
 function setMirrorOperationInFlight(inFlight: boolean, label?: string) {
   mirrorOperationInFlight = inFlight;
   mirrorToggleBtn.disabled = inFlight;
-  mirrorToggleBtn.textContent = label ?? (isMirroring ? "Stop Mirroring" : "Start Mirroring");
+  mirrorLabel.textContent = label ?? (isMirroring ? "Stop Mirroring" : "Start Mirroring");
 }
 
 function settlePendingMirrorStart(requestId: string, error?: Error) {
@@ -348,8 +446,8 @@ function rejectPendingMirrorStart(requestId: string, message: string) {
 function resetMirrorUI() {
   isMirroring = false;
   clearQueuedMirrorRegionUpdates();
-  mirrorToggleBtn.textContent = "Start Mirroring";
-  mirrorStatusEl.textContent = "";
+  syncMirrorUI(false);
+  mirrorStatusEl.textContent = IDLE_MIRROR_STATUS;
 }
 
 async function startMirroring() {
@@ -360,9 +458,14 @@ async function startMirroring() {
   mirrorRequests.replace(requestId);
 
   try {
+    if (!(await isFrameVisible()) || !(await readFrameRect())) {
+      logDiag("INFO", `main: guide not visible on startMirroring req=${requestId}; auto-showing guide`);
+      await showGuide();
+    }
     const frame = await readFrameRect();
     if (!frame) throw new Error("Show the guide first.");
     if (!(await checkScreenRecording())) {
+      logDiag("WARN", `main: Screen Recording permission missing req=${requestId}`);
       if (mirrorRequests.clear(requestId)) resetMirrorUI();
       return;
     }
@@ -375,6 +478,10 @@ async function startMirroring() {
     const scaleFactor = scaleFactorForPoint(
       latestFrame.x + latestFrame.width / 2,
       latestFrame.y + latestFrame.height / 2,
+    );
+    logDiag(
+      "INFO",
+      `main: startMirroring req=${requestId} rect=(${latestFrame.x},${latestFrame.y} ${latestFrame.width}x${latestFrame.height} @${scaleFactor}x)`,
     );
     const started = waitForMirrorStart(requestId);
     try {
@@ -389,7 +496,9 @@ async function startMirroring() {
 
     if (!mirrorRequests.isCurrent(requestId)) return;
     isMirroring = true;
+    syncMirrorUI(true);
     mirrorStatusEl.textContent = 'Mirroring — share "Screen Reflection" in Slack.';
+    logDiag("INFO", `main: startMirroring active req=${requestId}`);
 
     // The user may have dragged or resized the guide while permission checks
     // and Rust startup were in flight. Reconcile capture to the latest rect
@@ -399,12 +508,18 @@ async function startMirroring() {
     try {
       const reconciledFrame = await readFrameRect();
       if (reconciledFrame && mirrorRequests.isCurrent(requestId)) {
+        logDiag(
+          "INFO",
+          `main: post-start reconcile req=${requestId} rect=(${reconciledFrame.x},${reconciledFrame.y} ${reconciledFrame.width}x${reconciledFrame.height})`,
+        );
         queueMirrorRegionUpdate(reconciledFrame);
       }
     } catch (err) {
       console.error("Failed to reconcile mirror region after startup", err);
+      logDiag("WARN", `main: post-start reconcile failed req=${requestId}: ${errorMessage(err)}`);
     }
   } catch (err) {
+    logDiag("ERROR", `main: startMirroring failed req=${requestId}: ${errorMessage(err)}`);
     // A failure from an older request must not reset a newer active session.
     if (mirrorRequests.clear(requestId)) {
       resetMirrorUI();
@@ -476,10 +591,12 @@ function setupMirrorSync() {
   });
 
   listen<MirrorErrorEvent>("mirror-start-failed", ({ payload }) => {
+    logDiag("ERROR", `main: mirror-start-failed req=${payload.requestId}: ${payload.message}`);
     rejectPendingMirrorStart(payload.requestId, payload.message);
   });
 
   listen<MirrorStoppedEvent>("mirror-stopped", ({ payload }) => {
+    logDiag("INFO", `main: mirror-stopped req=${payload.requestId}`);
     if (!mirrorRequests.matchesStopped(payload.requestId)) return;
     const requestId = payload.requestId!;
     mirrorRequests.clear(requestId);
@@ -488,6 +605,7 @@ function setupMirrorSync() {
   });
 
   listen<MirrorErrorEvent>("mirror-error", ({ payload }) => {
+    logDiag("ERROR", `main: mirror-error req=${payload.requestId}: ${payload.message}`);
     if (!mirrorRequests.clear(payload.requestId)) return;
     rejectPendingMirrorStart(payload.requestId, payload.message);
     resetMirrorUI();
@@ -524,15 +642,39 @@ async function installUpdate() {
 
 async function loadTargetApps() {
   const previous = targetAppSelect.value;
-  const names = await invoke<string[]>("list_target_windows");
-  targetAppSelect.innerHTML = "";
-  names.forEach((name) => {
-    const opt = document.createElement("option");
-    opt.value = name;
-    opt.textContent = name;
-    targetAppSelect.appendChild(opt);
-  });
-  if (names.includes(previous)) targetAppSelect.value = previous;
+  try {
+    const names = await invoke<string[]>("list_target_windows");
+    logDiag("INFO", `main: loadTargetApps count=${names.length}`);
+    targetAppSelect.innerHTML = "";
+    if (names.length === 0) {
+      const emptyOpt = document.createElement("option");
+      emptyOpt.value = "";
+      emptyOpt.textContent = "No apps found (check permissions)";
+      emptyOpt.disabled = true;
+      emptyOpt.selected = true;
+      targetAppSelect.appendChild(emptyOpt);
+      return;
+    }
+    names.forEach((name) => {
+      const opt = document.createElement("option");
+      opt.value = name;
+      opt.textContent = name;
+      targetAppSelect.appendChild(opt);
+    });
+    if (names.includes(previous)) targetAppSelect.value = previous;
+  } catch (err) {
+    const msg = errorMessage(err);
+    logDiag("ERROR", `main: loadTargetApps failed: ${msg}`);
+    targetAppSelect.innerHTML = "";
+    const errOpt = document.createElement("option");
+    errOpt.value = "";
+    errOpt.textContent = "No apps found (check permissions)";
+    errOpt.disabled = true;
+    errOpt.selected = true;
+    targetAppSelect.appendChild(errOpt);
+    snapStatusEl.textContent = msg;
+    void checkA11y();
+  }
 }
 
 function reportSnapError(err: unknown, noTargetMessage: string) {
@@ -573,6 +715,7 @@ async function fitGuideToApp() {
   try {
     const bounds = await invoke<WindowBounds>("get_window_bounds", { processName });
     await showFrame(bounds);
+    setGuideToggleUI(true);
     snapStatusEl.textContent = `Fit the guide to "${processName}".`;
   } catch (err) {
     reportSnapError(err, "That app has no window to fit the guide to.");
@@ -607,11 +750,16 @@ displaySelect.addEventListener("change", () => {
 document.getElementById("preset720")!.addEventListener("click", () => applyPreset("720p"));
 document.getElementById("preset1080")!.addEventListener("click", () => applyPreset("1080p"));
 document.getElementById("preset4k")!.addEventListener("click", () => applyPreset("4k"));
-document.getElementById("showGuide")!.addEventListener("click", showGuide);
-document.getElementById("hideGuide")!.addEventListener("click", hideGuide);
+guideToggleBtn.addEventListener("click", () => void toggleGuide());
 document.getElementById("snap")!.addEventListener("click", snap);
 document.getElementById("fitGuide")!.addEventListener("click", fitGuideToApp);
-document.getElementById("refreshApps")!.addEventListener("click", loadTargetApps);
+refreshAppsBtn.addEventListener("click", () => {
+  refreshAppsBtn.classList.remove("spinning");
+  void refreshAppsBtn.offsetWidth;
+  refreshAppsBtn.classList.add("spinning");
+  void loadTargetApps();
+  void checkA11y();
+});
 document.getElementById("openSettings")!.addEventListener("click", () => invoke("open_accessibility_settings"));
 updateNowBtn.addEventListener("click", installUpdate);
 mirrorToggleBtn.addEventListener("click", toggleMirroring);
@@ -627,3 +775,4 @@ checkForUpdates();
 setupGuideSync();
 setupTraySync();
 setupMirrorSync();
+void isFrameVisible().then(setGuideToggleUI).catch(() => {});

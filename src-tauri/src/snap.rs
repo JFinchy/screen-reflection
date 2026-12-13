@@ -1,6 +1,14 @@
+use crate::diag;
+use screencapturekit::shareable_content::SCShareableContent;
 use serde::Serialize;
+use std::collections::BTreeSet;
 use std::process::Command;
 use tauri::{AppHandle, Manager};
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXIsProcessTrusted() -> u8;
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -18,14 +26,13 @@ fn to_other<E: std::fmt::Display>(e: E) -> SnapError {
 
 #[tauri::command]
 pub fn check_accessibility_permission() -> bool {
-    // Any System Events GUI-scripting call requires Accessibility permission,
-    // so this harmless query doubles as a live permission probe.
-    Command::new("osascript")
-        .arg("-e")
-        .arg(r#"tell application "System Events" to get name of first process whose frontmost is true"#)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    let trusted = unsafe { AXIsProcessTrusted() != 0 };
+    diag::log(
+        "INFO",
+        "snap",
+        format!("check_accessibility_permission AXIsProcessTrusted={trusted}"),
+    );
+    trusted
 }
 
 #[tauri::command]
@@ -35,8 +42,78 @@ pub fn open_accessibility_settings() {
         .spawn();
 }
 
+fn is_self_app_name(name: &str) -> bool {
+    name.to_lowercase().replace(' ', "-") == "screen-reflection"
+}
+
+fn list_target_windows_via_sck() -> Result<Vec<String>, String> {
+    let content = SCShareableContent::create()
+        .with_on_screen_windows_only(true)
+        .with_exclude_desktop_windows(true)
+        .get()
+        .map_err(|e| e.to_string())?;
+    let current_pid = i32::try_from(std::process::id()).ok();
+    let mut names = BTreeSet::new();
+    for window in content.windows() {
+        if !window.is_on_screen() || window.window_layer() != 0 {
+            continue;
+        }
+        let Some(app) = window.owning_application() else {
+            continue;
+        };
+        if current_pid.is_some_and(|pid| app.process_id() == pid) {
+            continue;
+        }
+        let name = app.application_name();
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || is_self_app_name(trimmed)
+            || matches!(
+                trimmed,
+                "Window Server" | "Dock" | "Control Center" | "Notification Center"
+            )
+        {
+            continue;
+        }
+        names.insert(trimmed.to_string());
+    }
+    Ok(names.into_iter().collect())
+}
+
 #[tauri::command]
 pub fn list_target_windows() -> Result<Vec<String>, String> {
+    let trusted = unsafe { AXIsProcessTrusted() != 0 };
+    diag::log(
+        "INFO",
+        "snap",
+        format!("list_target_windows start AXIsProcessTrusted={trusted}"),
+    );
+
+    match list_target_windows_via_sck() {
+        Ok(sck_names) if !sck_names.is_empty() => {
+            diag::log(
+                "INFO",
+                "snap",
+                format!("list_target_windows SCK ok: count={}", sck_names.len()),
+            );
+            return Ok(sck_names);
+        }
+        Ok(_) => {
+            diag::log(
+                "INFO",
+                "snap",
+                "list_target_windows SCK returned empty list; falling back to System Events",
+            );
+        }
+        Err(err) => {
+            diag::log(
+                "WARN",
+                "snap",
+                format!("list_target_windows SCK failed ({err}); falling back to System Events"),
+            );
+        }
+    }
+
     let script = r#"tell application "System Events"
         set procNames to {}
         repeat with p in (every process whose background only is false)
@@ -50,24 +127,33 @@ pub fn list_target_windows() -> Result<Vec<String>, String> {
     set AppleScript's text item delimiters to linefeed
     return procNames as text"#;
 
-    let output = Command::new("osascript")
-        .arg("-e")
-        .arg(script)
-        .output()
-        .map_err(|e| e.to_string())?;
+    let output = Command::new("osascript").arg("-e").arg(script).output().map_err(|err| {
+        let msg = err.to_string();
+        diag::log("WARN", "snap", format!("list_target_windows osascript spawn failed: {msg}"));
+        msg
+    })?;
 
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).to_string());
-    }
-
-    // Dev builds report the process name as the raw binary ("screen-reflection");
-    // a bundled .app reports the display name ("Screen Reflection") instead.
-    let names = String::from_utf8_lossy(&output.stdout)
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let names: Vec<String> = String::from_utf8_lossy(&output.stdout)
         .lines()
         .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty() && l.to_lowercase().replace(' ', "-") != "screen-reflection")
+        .filter(|l| !l.is_empty() && !is_self_app_name(l))
         .collect();
-    Ok(names)
+    diag::log(
+        if output.status.success() { "INFO" } else { "WARN" },
+        "snap",
+        format!(
+            "list_target_windows osascript fallback status={} count={} stderr={:?}",
+            output.status,
+            names.len(),
+            stderr
+        ),
+    );
+    if output.status.success() {
+        Ok(names)
+    } else {
+        Err(stderr)
+    }
 }
 
 fn escape_applescript_string(s: &str) -> String {
@@ -103,11 +189,83 @@ pub struct WindowBounds {
     pub height: f64,
 }
 
+fn select_target_window_frame(
+    frames: &[(f64, f64, f64, f64)],
+) -> Option<(f64, f64, f64, f64)> {
+    if let Some(&frame) = frames.iter().find(|&&(_, _, w, h)| w >= 100.0 && h >= 100.0) {
+        return Some(frame);
+    }
+    frames
+        .iter()
+        .copied()
+        .filter(|&(_, _, w, h)| w > 0.0 && h > 0.0)
+        .max_by(|a, b| (a.2 * a.3).total_cmp(&(b.2 * b.3)))
+}
+
+fn get_window_bounds_via_sck(process_name: &str) -> Result<Option<WindowBounds>, String> {
+    let content = SCShareableContent::create()
+        .with_on_screen_windows_only(true)
+        .with_exclude_desktop_windows(true)
+        .get()
+        .map_err(|e| e.to_string())?;
+    let target = process_name.trim();
+    let frames: Vec<(f64, f64, f64, f64)> = content
+        .windows()
+        .into_iter()
+        .filter(|w| {
+            w.is_on_screen()
+                && w.window_layer() == 0
+                && w.owning_application()
+                    .is_some_and(|app| app.application_name().trim().eq_ignore_ascii_case(target))
+        })
+        .map(|w| {
+            let f = w.frame();
+            (f.origin.x, f.origin.y, f.size.width, f.size.height)
+        })
+        .collect();
+
+    let Some((x, y, width, height)) = select_target_window_frame(&frames) else {
+        return Ok(None);
+    };
+    let bounds = WindowBounds {
+        x,
+        y,
+        width,
+        height,
+    };
+    diag::log(
+        "INFO",
+        "snap",
+        format!(
+            "get_window_bounds SCK ok app={process_name:?} bounds=({x:.0},{y:.0} {width:.0}x{height:.0})"
+        ),
+    );
+    Ok(Some(bounds))
+}
+
 /// The inverse of `snap_target_window`: reads the target app's current
 /// window bounds instead of setting them, so the guide can be fit around
 /// wherever that app already is instead of moving the app to the guide.
 #[tauri::command]
 pub fn get_window_bounds(process_name: String) -> Result<WindowBounds, SnapError> {
+    match get_window_bounds_via_sck(&process_name) {
+        Ok(Some(bounds)) => return Ok(bounds),
+        Ok(None) => {
+            diag::log(
+                "INFO",
+                "snap",
+                format!("get_window_bounds SCK found no matching window for {process_name:?}; falling back to osascript"),
+            );
+        }
+        Err(err) => {
+            diag::log(
+                "WARN",
+                "snap",
+                format!("get_window_bounds SCK failed for {process_name:?} ({err}); falling back to osascript"),
+            );
+        }
+    }
+
     let escaped_name = escape_applescript_string(&process_name);
 
     let script = format!(
@@ -123,18 +281,39 @@ pub fn get_window_bounds(process_name: String) -> Result<WindowBounds, SnapError
     let output = Command::new("osascript").arg("-e").arg(&script).output().map_err(to_other)?;
 
     if !output.status.success() {
-        return Err(classify_osascript_error(String::from_utf8_lossy(&output.stderr).to_string()));
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        let classified = classify_osascript_error(stderr.clone());
+        diag::log(
+            "WARN",
+            "snap",
+            format!(
+                "get_window_bounds failed app={process_name:?} kind={} stderr={:?}",
+                classified.kind,
+                stderr.trim()
+            ),
+        );
+        return Err(classified);
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let parts: Vec<f64> = stdout.trim().split(',').filter_map(|s| s.trim().parse().ok()).collect();
     let [x, y, width, height] = parts[..] else {
+        diag::log(
+            "ERROR",
+            "snap",
+            format!("get_window_bounds unexpected output app={process_name:?}: {stdout:?}"),
+        );
         return Err(SnapError {
             kind: "other".into(),
             message: format!("unexpected osascript output: {stdout}"),
         });
     };
 
+    diag::log(
+        "INFO",
+        "snap",
+        format!("get_window_bounds app={process_name:?} bounds=({x:.0},{y:.0} {width:.0}x{height:.0})"),
+    );
     Ok(WindowBounds { x, y, width, height })
 }
 
@@ -183,8 +362,51 @@ pub fn snap_target_window(app: AppHandle, process_name: String) -> Result<String
         .map_err(to_other)?;
 
     if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        diag::log(
+            "INFO",
+            "snap",
+            format!("snap_target_window succeeded app={name:?} rect=({x},{y} {w}x{h})"),
+        );
+        Ok(name)
     } else {
-        Err(classify_osascript_error(String::from_utf8_lossy(&output.stderr).to_string()))
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        let classified = classify_osascript_error(stderr.clone());
+        diag::log(
+            "WARN",
+            "snap",
+            format!(
+                "snap_target_window failed app={process_name:?} rect=({x},{y} {w}x{h}) kind={} stderr={:?}",
+                classified.kind,
+                stderr.trim()
+            ),
+        );
+        Err(classified)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_target_window_frame;
+
+    #[test]
+    fn target_window_selection_prefers_first_normal_sized_window() {
+        let frames = [
+            (10.0, 20.0, 24.0, 24.0),
+            (100.0, 120.0, 900.0, 640.0),
+            (200.0, 220.0, 1200.0, 800.0),
+        ];
+        assert_eq!(
+            select_target_window_frame(&frames),
+            Some((100.0, 120.0, 900.0, 640.0))
+        );
+    }
+
+    #[test]
+    fn target_window_selection_falls_back_to_largest_small_window_or_none() {
+        let small = [(0.0, 0.0, 40.0, 40.0), (10.0, 10.0, 80.0, 60.0)];
+        assert_eq!(select_target_window_frame(&small), Some((10.0, 10.0, 80.0, 60.0)));
+        assert_eq!(select_target_window_frame(&[]), None);
+        assert_eq!(select_target_window_frame(&[(0.0, 0.0, 0.0, 50.0)]), None);
     }
 }

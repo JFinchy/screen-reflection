@@ -118,15 +118,20 @@ if (role === "top" || role === "bottom") {
   });
 }
 
+listen<{ mirroring: boolean }>("mirror-state-changed", (event) => {
+  document.body.classList.toggle("is-live", event.payload.mirroring);
+});
+
 if (role === "top") {
   const labelEl = document.getElementById("label")!;
+  const labelTextEl = document.getElementById("labelText")!;
   labelEl.hidden = false;
 
   const updateLabel = (frame: FrameRect) => {
     const dpr = window.devicePixelRatio;
     const w = Math.round(frame.width);
     const h = Math.round(frame.height);
-    labelEl.textContent = `${w}×${h}pt · ${Math.round(w * dpr)}×${Math.round(h * dpr)}px`;
+    labelTextEl.textContent = `${w}×${h}pt · ${Math.round(w * dpr)}×${Math.round(h * dpr)}px`;
   };
 
   listen<FrameRect>(FRAME_CHANGED_EVENT, (event) => updateLabel(event.payload));

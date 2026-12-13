@@ -1,3 +1,4 @@
+use crate::diag;
 use objc2::runtime::AnyClass;
 use objc2::{available, sel, MainThreadMarker};
 use objc2_app_kit::{NSAutoresizingMaskOptions, NSView};
@@ -29,9 +30,17 @@ pub struct RendererAccess {
     /// stream starts, the native path is silently black and must fall back
     /// to JPEG instead of dropping frames forever.
     started_at: std::time::Instant,
+    last_heartbeat: std::time::Instant,
+    first_callback_logged: bool,
     frames_enqueued: u64,
     frames_seen: u64,
     retime_failures: u32,
+    dropped_status: u64,
+    dropped_idle: u64,
+    dropped_invalid: u64,
+    dropped_not_ready: u64,
+    dropped_renderer_busy: u64,
+    flushed_for_resume: u64,
 }
 
 // SAFETY: Apple specifically documents `AVSampleBufferDisplayLayer`'s
@@ -151,13 +160,22 @@ pub fn attach(
     let renderer = unsafe { layer.sampleBufferRenderer() };
     let renderer_pointer = NonNull::new(objc2::rc::Retained::as_ptr(&renderer).cast_mut())
         .ok_or("AVSampleBufferDisplayLayer returned a null renderer")?;
+    let now_instant = std::time::Instant::now();
     let access = Arc::new(Mutex::new(RendererAccess {
         renderer: renderer_pointer,
         accepting: true,
-        started_at: std::time::Instant::now(),
+        started_at: now_instant,
+        last_heartbeat: now_instant,
+        first_callback_logged: false,
         frames_enqueued: 0,
         frames_seen: 0,
         retime_failures: 0,
+        dropped_status: 0,
+        dropped_idle: 0,
+        dropped_invalid: 0,
+        dropped_not_ready: 0,
+        dropped_renderer_busy: 0,
+        flushed_for_resume: 0,
     }));
 
     // SAFETY: This weak-linked NSString constant is read only after the macOS
@@ -177,17 +195,42 @@ pub fn attach(
     // Use the parent's own NSRect throughout, avoiding a CGRect/NSRect
     // conversion. The host is a sibling of WKWebView inside Wry's parent, not
     // a replacement contentView or a modification of WebKit's view hierarchy.
-    let host = NSView::initWithFrame(mtm.alloc(), parent.bounds());
+    let parent_bounds = parent.bounds();
+    let host = NSView::initWithFrame(mtm.alloc(), parent_bounds);
     host.setAutoresizingMask(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
-    host.setWantsLayer(true);
+    // Layer-hosting view contract: assign the custom backing layer before
+    // enabling wantsLayer.
     host.setLayer(Some(&layer));
-    layer.setFrame(parent.bounds());
+    host.setWantsLayer(true);
+    layer.setFrame(parent_bounds);
     // The NSView autoresizes, but a custom backing layer needs its own mask
     // or it can keep the attach-time (possibly stale/zero) frame on resize.
     layer.setAutoresizingMask(
         CAAutoresizingMask::LayerWidthSizable | CAAutoresizingMask::LayerHeightSizable,
+    );
+    let host_bounds = host.bounds();
+    let layer_frame = layer.frame();
+    diag::log(
+        "INFO",
+        "native_mirror",
+        format!(
+            "attach gen={generation} parent_bounds=({:.0},{:.0} {:.0}x{:.0}) \
+             host_bounds=({:.0},{:.0} {:.0}x{:.0}) layer_frame=({:.0},{:.0} {:.0}x{:.0})",
+            parent_bounds.origin.x,
+            parent_bounds.origin.y,
+            parent_bounds.size.width,
+            parent_bounds.size.height,
+            host_bounds.origin.x,
+            host_bounds.origin.y,
+            host_bounds.size.width,
+            host_bounds.size.height,
+            layer_frame.origin.x,
+            layer_frame.origin.y,
+            layer_frame.size.width,
+            layer_frame.size.height,
+        ),
     );
 
     let backing_layer = host.layer();
@@ -255,6 +298,25 @@ pub fn flush_and_detach(mtm: MainThreadMarker, generation: u64) {
         }
     });
     if let Some(native) = native {
+        {
+            let access = lock_renderer(&native.access);
+            diag::log(
+                "INFO",
+                "native_mirror",
+                format!(
+                    "flush_and_detach gen={} seen={} enqueued={} drops(status={} idle={} invalid={} not_ready={} busy={}) flushes={}",
+                    native.generation,
+                    access.frames_seen,
+                    access.frames_enqueued,
+                    access.dropped_status,
+                    access.dropped_idle,
+                    access.dropped_invalid,
+                    access.dropped_not_ready,
+                    access.dropped_renderer_busy,
+                    access.flushed_for_resume,
+                ),
+            );
+        }
         discard_partial_renderer(&native.access);
         native.host.removeFromSuperview();
         // `native` drops here on the main thread, after the renderer can no
@@ -282,10 +344,19 @@ pub(crate) const FIRST_FRAME_TIMEOUT: std::time::Duration = std::time::Duration:
 /// before `start_capture`), not at renderer attach time.
 pub fn note_stream_started(access: &Arc<Mutex<RendererAccess>>) {
     let mut access = lock_renderer(access);
-    access.started_at = std::time::Instant::now();
+    let now = std::time::Instant::now();
+    access.started_at = now;
+    access.last_heartbeat = now;
+    access.first_callback_logged = false;
     access.frames_enqueued = 0;
     access.frames_seen = 0;
     access.retime_failures = 0;
+    access.dropped_status = 0;
+    access.dropped_idle = 0;
+    access.dropped_invalid = 0;
+    access.dropped_not_ready = 0;
+    access.dropped_renderer_busy = 0;
+    access.flushed_for_resume = 0;
 }
 
 /// True when the session is still accepting frames but none has been
@@ -300,6 +371,12 @@ pub fn watchdog_expired(access: &Arc<Mutex<RendererAccess>>) -> bool {
 
 fn enqueued_count(access: &Arc<Mutex<RendererAccess>>) -> u64 {
     lock_renderer(access).frames_enqueued
+}
+
+fn record_drop(access: &Arc<Mutex<RendererAccess>>, counter: impl FnOnce(&mut RendererAccess)) {
+    let mut guard = lock_renderer(access);
+    guard.frames_seen += 1;
+    counter(&mut guard);
 }
 
 /// Returns true when retime failures are persistent enough to be fatal.
@@ -323,26 +400,71 @@ pub fn enqueue_sample(
         return Err("native renderer became unavailable on this OS".to_string());
     }
 
+    let frame_status = sample.frame_status();
+    let is_valid = sample.is_valid();
+    let data_ready_initial = sample.data_is_ready();
+    let should_log_first = {
+        let mut guard = lock_renderer(access);
+        if !guard.first_callback_logged {
+            guard.first_callback_logged = true;
+            true
+        } else {
+            false
+        }
+    };
+    if should_log_first {
+        let img = sample.image_buffer();
+        let (has_img, fmt, iosurf) = match &img {
+            Some(pb) => (
+                true,
+                format!("{}", PixelFormat::from(pb.pixel_format())),
+                pb.is_backed_by_io_surface(),
+            ),
+            None => (false, "none".to_string(), false),
+        };
+        let orig_pts = sample.presentation_timestamp();
+        let host_now = host_media_time();
+        diag::log(
+            "INFO",
+            "native_mirror",
+            format!(
+                "first callback: status={frame_status:?} valid={is_valid} data_ready={data_ready_initial} \
+                 has_img={has_img} fmt={fmt} iosurface={iosurf} \
+                 orig_pts={}/{} host_now={}/{}",
+                orig_pts.value,
+                orig_pts.timescale,
+                host_now.value,
+                host_now.timescale,
+            ),
+        );
+    }
+
     // Validation runs before the renderer lock: make_data_ready can block on
     // the producer, and holding the lock across it would stall teardown.
     // Blank/suspended/stopped samples carry no new pixels. Idle samples are
     // only useful before the first frame (they may still carry the initial
     // image); after a frame has been enqueued they have nothing new to show.
-    match sample.frame_status() {
+    match frame_status {
         Some(SCFrameStatus::Blank | SCFrameStatus::Suspended | SCFrameStatus::Stopped) => {
+            record_drop(access, |g| g.dropped_status += 1);
             return Ok(());
         }
-        Some(SCFrameStatus::Idle) if enqueued_count(access) > 0 => return Ok(()),
+        Some(SCFrameStatus::Idle) if enqueued_count(access) > 0 => {
+            record_drop(access, |g| g.dropped_idle += 1);
+            return Ok(());
+        }
         _ => {}
     }
-    if !sample.is_valid() {
+    if !is_valid {
+        record_drop(access, |g| g.dropped_invalid += 1);
         return Ok(());
     }
-    if !sample.data_is_ready() {
+    if !data_ready_initial {
         // SCK sometimes delivers a buffer before its data is marked ready;
         // asking for readiness here is cheaper than losing the first frame.
         let _ = sample.make_data_ready();
         if !sample.data_is_ready() {
+            record_drop(access, |g| g.dropped_not_ready += 1);
             return Ok(());
         }
     }
@@ -351,20 +473,38 @@ pub fn enqueue_sample(
         // Only idle samples may legitimately lack pixels. Any other status
         // arriving without an image buffer means the stream changed under us;
         // fall back rather than freezing on the last frame.
-        if matches!(sample.frame_status(), Some(SCFrameStatus::Idle)) {
+        if matches!(frame_status, Some(SCFrameStatus::Idle)) {
+            record_drop(access, |g| g.dropped_idle += 1);
             return Ok(());
         }
+        diag::log(
+            "WARN",
+            "native_mirror",
+            format!("content-bearing sample has no image buffer (status={frame_status:?})"),
+        );
         return Err("content-bearing sample has no image buffer".to_string());
     };
     let actual_format = PixelFormat::from(pixel_buffer.pixel_format());
     if actual_format != PixelFormat::BGRA {
+        diag::log(
+            "WARN",
+            "native_mirror",
+            format!("unexpected pixel format {actual_format}"),
+        );
         return Err(format!(
             "native renderer requires BGRA, received {actual_format}"
         ));
     }
     if !pixel_buffer.is_backed_by_io_surface() {
+        diag::log(
+            "WARN",
+            "native_mirror",
+            "image buffer is not backed by IOSurface",
+        );
         return Err("native renderer requires an IOSurface-backed image buffer".to_string());
     }
+    let pb_width = pixel_buffer.width();
+    let pb_height = pixel_buffer.height();
 
     // Retime to the host media clock. Without this the renderer interprets
     // SCK's timestamps against CACurrentMediaTime and can queue every frame
@@ -374,6 +514,11 @@ pub fn enqueue_sample(
         return Err("could not build a usable host presentation timestamp".to_string());
     }
     if let Err(status) = sample.set_output_presentation_timestamp(now) {
+        diag::log(
+            "WARN",
+            "native_mirror",
+            format!("set_output_presentation_timestamp failed: OSStatus {status}"),
+        );
         // A single retime failure drops one frame; only persistent failures
         // are session-fatal.
         if record_retime_failure(access) {
@@ -395,12 +540,13 @@ pub fn enqueue_sample(
     // validation. (The timer-based watchdog in capture.rs covers the case
     // where no callbacks arrive at all.)
     if access.frames_enqueued == 0 && access.started_at.elapsed() > FIRST_FRAME_TIMEOUT {
-        return Err(format!(
+        let msg = format!(
             "native renderer received no presentable frame within {FIRST_FRAME_TIMEOUT:?} \
-             (seen={}, status={:?})",
+             (seen={}, status={frame_status:?})",
             access.frames_seen,
-            sample.frame_status(),
-        ));
+        );
+        diag::log("WARN", "native_mirror", &msg);
+        return Err(msg);
     }
     // SAFETY: The main-thread owner keeps this renderer retained until it has
     // cleared accepting, stopped SCK, and acquired this mutex for its flush.
@@ -414,6 +560,15 @@ pub fn enqueue_sample(
     if unsafe { renderer.requiresFlushToResumeDecoding() } {
         // SAFETY: Same invariants as enqueue below.
         unsafe { renderer.flush() };
+        access.flushed_for_resume += 1;
+        diag::log(
+            "WARN",
+            "native_mirror",
+            format!(
+                "renderer required flush to resume decoding (count={})",
+                access.flushed_for_resume
+            ),
+        );
         return Ok(());
     }
     // SAFETY: `renderer` is live and exclusively accessed through this mutex;
@@ -427,12 +582,22 @@ pub fn enqueue_sample(
             .map(|error| error.localizedDescription().to_string())
             .unwrap_or_else(|| "unknown renderer error".to_string());
         access.accepting = false;
+        diag::log(
+            "ERROR",
+            "native_mirror",
+            format!("AVSampleBufferVideoRenderer Failed: {diagnostic}"),
+        );
         return Err(format!("AVSampleBufferVideoRenderer failed: {diagnostic}"));
     }
     if status != AVQueuedSampleBufferRenderingStatus::Unknown
         && status != AVQueuedSampleBufferRenderingStatus::Rendering
     {
         access.accepting = false;
+        diag::log(
+            "ERROR",
+            "native_mirror",
+            format!("AVSampleBufferVideoRenderer unexpected status {}", status.0),
+        );
         return Err(format!(
             "AVSampleBufferVideoRenderer has unexpected status {}",
             status.0
@@ -442,6 +607,7 @@ pub fn enqueue_sample(
     if !unsafe { renderer.isReadyForMoreMediaData() } {
         // Live preview policy: drop this frame rather than retaining a pending
         // sample or allowing AVFoundation's queue to add latency.
+        access.dropped_renderer_busy += 1;
         return Ok(());
     }
 
@@ -456,6 +622,41 @@ pub fn enqueue_sample(
     // Apple explicitly supports background enqueueing through this object.
     unsafe { renderer.enqueueSampleBuffer(core_media_sample) };
     access.frames_enqueued += 1;
+    let post_status = unsafe { renderer.status() };
+    if access.frames_enqueued == 1 {
+        diag::log(
+            "INFO",
+            "native_mirror",
+            format!(
+                "first frame enqueued after {}ms: pb={}x{} renderer_status={}",
+                access.started_at.elapsed().as_millis(),
+                pb_width,
+                pb_height,
+                post_status.0,
+            ),
+        );
+    } else if access.last_heartbeat.elapsed() >= std::time::Duration::from_secs(5) {
+        access.last_heartbeat = std::time::Instant::now();
+        diag::log(
+            "INFO",
+            "native_mirror",
+            format!(
+                "heartbeat seen={} enqueued={} pb={}x{} status={} \
+                 drops(status={} idle={} invalid={} not_ready={} busy={}) flushes={}",
+                access.frames_seen,
+                access.frames_enqueued,
+                pb_width,
+                pb_height,
+                post_status.0,
+                access.dropped_status,
+                access.dropped_idle,
+                access.dropped_invalid,
+                access.dropped_not_ready,
+                access.dropped_renderer_busy,
+                access.flushed_for_resume,
+            ),
+        );
+    }
     Ok(())
 }
 
@@ -537,6 +738,23 @@ pub fn sync_layer_frame(mtm: MainThreadMarker, generation: u64) {
     if let Some((host, layer)) = handles {
         let bounds = host.bounds();
         layer.setFrame(bounds);
+        let layer_frame = layer.frame();
+        diag::log(
+            "INFO",
+            "native_mirror",
+            format!(
+                "sync_layer_frame gen={generation} host_bounds=({:.0},{:.0} {:.0}x{:.0}) \
+                 layer_frame=({:.0},{:.0} {:.0}x{:.0})",
+                bounds.origin.x,
+                bounds.origin.y,
+                bounds.size.width,
+                bounds.size.height,
+                layer_frame.origin.x,
+                layer_frame.origin.y,
+                layer_frame.size.width,
+                layer_frame.size.height,
+            ),
+        );
     }
 }
 

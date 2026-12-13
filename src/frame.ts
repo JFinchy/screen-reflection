@@ -84,6 +84,7 @@ export async function readFrameRect(): Promise<FrameRect | null> {
   const top = await WebviewWindow.getByLabel("guide-top");
   const bottom = await WebviewWindow.getByLabel("guide-bottom");
   if (!top || !bottom) return null;
+  if (!(await top.isVisible()) || !(await bottom.isVisible())) return null;
   const scale = await top.scaleFactor();
   const topPos = await top.outerPosition();
   const topSize = await top.outerSize();
@@ -93,5 +94,6 @@ export async function readFrameRect(): Promise<FrameRect | null> {
   const y = topPos.y / scale;
   const width = topSize.width / scale;
   const height = (bottomPos.y + bottomSize.height) / scale - y;
+  if (width <= BORDER * 2 || height <= BORDER * 2) return null;
   return { x, y, width, height };
 }

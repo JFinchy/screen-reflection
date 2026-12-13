@@ -8,7 +8,8 @@
     "build": "tsc && vite build",
     "test": "node --test tests/*.test.ts",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "install:local": "bash scripts/install-local.sh"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

@@ -31,10 +31,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .menu(&menu)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show_panel" => {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.show();
-                    let _ = w.set_focus();
-                }
+                crate::show_controls(app);
             }
             // The guide is four separate border-strip windows driven from JS
             // (src/frame.ts), so the tray just asks the main window's JS to

@@ -8,85 +8,186 @@
   </head>
 
   <body>
-    <main class="container">
-      <h1>Screen Reflection</h1>
-      <p class="subtitle">Frame the perfect share, then Zoom/Huddle it.</p>
+    <main class="hud">
+      <!-- Header -->
+      <header class="app-header">
+        <div class="brand">
+          <img class="brand-icon-img" src="/src/assets/app-icon.png" alt="" width="30" height="30" />
+          <div>
+            <h1 class="brand-title">Screen Reflection</h1>
+            <p class="brand-sub">Portion share for Slack</p>
+          </div>
+        </div>
 
-      <div id="updateBanner" class="banner update" hidden>
-        <p id="updateText"></p>
-        <button type="button" id="updateNow">Update Now</button>
+        <div class="header-pills">
+          <span class="status-pill" id="statusPill">
+            <span class="dot"></span>
+            <span id="statusText">Ready</span>
+          </span>
+          <button type="button" class="guide-pill" id="guideToggle" aria-pressed="false" title="Show or hide guide frame">
+            <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="2" y="3" width="12" height="10" rx="2" stroke="currentColor" stroke-width="1.75" stroke-dasharray="3 2" />
+            </svg>
+            <span>Guide</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Update banner -->
+      <div id="updateBanner" class="notice info" hidden>
+        <div class="notice-left">
+          <span class="notice-icon" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+              <path d="M8 2.5v7m0 0 2.5-2.5M8 9.5 5.5 7M3 12.5h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </span>
+          <p id="updateText" class="notice-text"></p>
+        </div>
+        <button type="button" id="updateNow" class="notice-btn">Update</button>
       </div>
 
-      <section class="field">
-        <label for="display">Display</label>
-        <select id="display"></select>
-      </section>
+      <!-- Hero Start/Stop Mirroring -->
+      <div class="hero-wrap">
+        <button type="button" id="mirrorToggle" class="hero-btn">
+          <svg id="mirrorIcon" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <rect x="2" y="3" width="12" height="10" rx="2" stroke="currentColor" stroke-width="1.6" />
+            <path d="M6.75 6.25 10.25 8l-3.5 1.75V6.25Z" fill="currentColor" />
+          </svg>
+          <span id="mirrorLabel">Start Mirroring</span>
+          <span id="mirrorTimer" class="hero-timer" hidden>00:00</span>
+        </button>
+        <p id="mirrorStatus" class="hero-caption">Captures framed zone into "Screen Reflection"</p>
+      </div>
 
-      <section class="field">
-        <label>Aspect ratio</label>
-        <div class="segmented" id="aspect">
+      <!-- Screen Recording permission banner -->
+      <div id="screenRecordingBanner" class="notice" hidden>
+        <div class="notice-left">
+          <span class="notice-icon" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+              <path d="M8 2.5 14 13H2L8 2.5Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+              <path d="M8 6.5v3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              <circle cx="8" cy="11.2" r="0.7" fill="currentColor" />
+            </svg>
+          </span>
+          <p class="notice-text">Screen Recording access required.</p>
+        </div>
+        <button type="button" id="openScreenRecordingSettings" class="notice-btn">Settings</button>
+      </div>
+
+      <!-- Capture Zone Card -->
+      <section class="card" aria-label="Capture zone">
+        <div class="card-head">
+          <span class="card-title">Capture Zone</span>
+        </div>
+
+        <div class="select-wrap">
+          <span class="select-leading" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+              <rect x="1.75" y="2.5" width="12.5" height="8.5" rx="1.5" stroke="currentColor" stroke-width="1.4" />
+              <path d="M5.5 13.5h5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+            </svg>
+          </span>
+          <select id="display" aria-label="Display"></select>
+          <span class="select-trailing" aria-hidden="true">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
+              <path d="M4.5 6.5 8 10l3.5-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </span>
+        </div>
+
+        <div class="segmented" id="aspect" role="group" aria-label="Aspect ratio">
           <button type="button" data-aspect="16:9" class="active">16:9</button>
           <button type="button" data-aspect="4:3">4:3</button>
           <button type="button" data-aspect="1:1">1:1</button>
           <button type="button" data-aspect="free">Free</button>
         </div>
-      </section>
 
-      <section class="field row">
-        <div>
-          <label for="width">Width (pt)</label>
-          <input id="width" type="number" min="100" value="960" />
+        <div class="dim-row">
+          <label class="num-field">
+            <span class="num-prefix">W</span>
+            <input id="width" type="number" min="100" value="960" />
+            <span class="num-suffix">pt</span>
+          </label>
+          <label class="num-field">
+            <span class="num-prefix">H</span>
+            <input id="height" type="number" min="100" value="540" />
+            <span class="num-suffix">pt</span>
+          </label>
+          <div class="preset-group" role="group" aria-label="Resolution presets">
+            <button type="button" id="preset720" class="preset-btn">720p</button>
+            <button type="button" id="preset1080" class="preset-btn">1080p</button>
+            <button type="button" id="preset4k" class="preset-btn">4K</button>
+          </div>
         </div>
-        <div>
-          <label for="height">Height (pt)</label>
-          <input id="height" type="number" min="100" value="540" />
+
+        <div id="sizeBadge" class="telemetry">
+          <span id="telemetryPx" class="telemetry-px">— × — px</span>
+          <span id="telemetryBadge" class="telemetry-badge good">
+            <span class="telemetry-dot"></span>
+            <span id="telemetryLabel">—</span>
+          </span>
         </div>
       </section>
 
-      <section class="field row">
-        <button type="button" id="preset720">720p</button>
-        <button type="button" id="preset1080">1080p</button>
-        <button type="button" id="preset4k">4K</button>
-      </section>
-
-      <div id="sizeBadge" class="badge"></div>
-
-      <section class="field row actions">
-        <button type="button" id="showGuide" class="primary">Show Guide</button>
-        <button type="button" id="hideGuide">Hide Guide</button>
-      </section>
-
-      <section class="field">
-        <button type="button" id="mirrorToggle" class="primary">Start Mirroring</button>
-        <p class="hint">
-          Captures just the framed zone into a "Screen Reflection" window —
-          share that window in Slack instead of your whole screen.
-        </p>
-        <div id="mirrorStatus" class="hint"></div>
-      </section>
-
-      <div id="screenRecordingBanner" class="banner" hidden>
-        <p>Screen Reflection needs Screen Recording permission to mirror the framed zone.</p>
-        <button type="button" id="openScreenRecordingSettings">Open Settings</button>
-      </div>
-
-      <section class="field">
-        <label for="targetApp">Match this app and the guide</label>
-        <div class="row">
-          <select id="targetApp"></select>
-          <button type="button" id="refreshApps">⟳</button>
+      <!-- Match App Window Card -->
+      <section class="card" aria-label="Match app window">
+        <div class="card-head">
+          <span class="card-title">Match App Window</span>
         </div>
-        <div class="field row actions">
-          <button type="button" id="snap" class="primary">Snap App to Guide</button>
-          <button type="button" id="fitGuide" class="primary">Fit Guide to App</button>
-        </div>
-        <div id="snapStatus" class="hint"></div>
-      </section>
 
-      <div id="a11yBanner" class="banner" hidden>
-        <p>Screen Reflection needs Accessibility permission to resize other windows.</p>
-        <button type="button" id="openSettings">Open Settings</button>
-      </div>
+        <div class="app-picker-row">
+          <div class="select-wrap">
+            <select id="targetApp" class="no-leading" aria-label="Target application"></select>
+            <span class="select-trailing" aria-hidden="true">
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
+                <path d="M4.5 6.5 8 10l3.5-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </span>
+          </div>
+          <button type="button" id="refreshApps" class="icon-btn" title="Refresh app list" aria-label="Refresh app list">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M13.2 8a5.2 5.2 0 1 1-1.35-3.5M13.2 2.8v2.7h-2.7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="split-actions">
+          <button type="button" id="fitGuide" class="sec-btn">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M6 2.5H2.5V6M10 2.5h3.5V6M6 13.5H2.5V10M10 13.5h3.5V10" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>Fit Guide</span>
+          </button>
+          <button type="button" id="snap" class="sec-btn">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="2.5" y="3.5" width="11" height="9" rx="1.5" stroke="currentColor" stroke-width="1.4" />
+              <path d="M5.5 8h5M8 5.5v5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+            </svg>
+            <span>Snap App</span>
+            <span id="snapLock" class="lock-tag" hidden title="Requires Accessibility permission">
+              <svg width="11" height="11" viewBox="0 0 16 16" fill="none">
+                <rect x="3.5" y="7" width="9" height="6.5" rx="1.5" stroke="currentColor" stroke-width="1.5" />
+                <path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7" stroke="currentColor" stroke-width="1.5" />
+              </svg>
+            </span>
+          </button>
+        </div>
+
+        <p id="snapStatus" class="snap-feedback"></p>
+
+        <div id="a11yBanner" class="notice" hidden>
+          <div class="notice-left">
+            <span class="notice-icon" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                <rect x="3.5" y="7" width="9" height="6.5" rx="1.5" stroke="currentColor" stroke-width="1.5" />
+                <path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7" stroke="currentColor" stroke-width="1.5" />
+              </svg>
+            </span>
+            <p class="notice-text">Accessibility needed to Snap App (Fit Guide works without it).</p>
+          </div>
+          <button type="button" id="openSettings" class="notice-btn">Settings</button>
+        </div>
+      </section>
     </main>
     <script type="module" src="/src/main.ts"></script>
   </body>

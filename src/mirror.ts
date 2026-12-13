@@ -39,6 +39,10 @@ const requests = new MirrorRequestGate();
 let pending: PendingFrame | null = null;
 let rafScheduled = false;
 
+function logDiag(level: "INFO" | "WARN" | "ERROR", message: string) {
+  void invoke("log_frontend", { level, message }).catch(() => {});
+}
+
 function scheduleDraw() {
   if (rafScheduled) return;
   rafScheduled = true;
@@ -68,8 +72,9 @@ async function drawPending() {
       }
       ctx.drawImage(bitmap, 0, 0);
     }
-  } catch {
+  } catch (err) {
     // A partial/corrupt frame is rare and harmless — the next one covers it.
+    logDiag("WARN", `mirror: drawPending decode/draw error req=${requestId}: ${errorMessage(err)}`);
   } finally {
     bitmap?.close();
     // Release only the matching Rust session's single-frame gate. An old async
@@ -111,8 +116,13 @@ async function handleStartRequest(payload: MirrorStartRequest) {
 
   let rustStarted = false;
   try {
+    logDiag(
+      "INFO",
+      `mirror: invoking start_mirror req=${requestId} rect=(${payload.x},${payload.y} ${payload.width}x${payload.height} @${payload.scaleFactor}x)`,
+    );
     await invoke("start_mirror", { ...payload, channel });
     rustStarted = true;
+    logDiag("INFO", `mirror: start_mirror resolved req=${requestId}`);
 
     if (!requests.isCurrent(requestId)) {
       // A newer request or cancellation won while Rust was starting. This stop
@@ -121,6 +131,7 @@ async function handleStartRequest(payload: MirrorStartRequest) {
     }
     await emitTo("main", "mirror-started", { requestId });
   } catch (err) {
+    logDiag("ERROR", `mirror: start_mirror failed req=${requestId}: ${errorMessage(err)}`);
     // If start succeeded but stale cleanup/response failed, make a second safe
     // attempt to prevent an unowned late stream. A stale ID is a no-op in Rust.
     if (rustStarted) {
@@ -143,6 +154,7 @@ async function handleStartRequest(payload: MirrorStartRequest) {
 // explicit starts cannot overtake newer ones.
 let startQueue: Promise<void> = Promise.resolve();
 listen<MirrorStartRequest>("mirror-start", ({ payload }) => {
+  logDiag("INFO", `mirror: received mirror-start req=${payload.requestId}`);
   // Invalidate old channel handlers and async draws immediately on delivery,
   // before this request waits behind an older invoke in startQueue. Clearing
   // the canvas prevents an explicit replacement from briefly revealing pixels
@@ -159,11 +171,13 @@ listen<MirrorStartRequest>("mirror-start", ({ payload }) => {
 });
 
 listen<MirrorStoppedEvent>("mirror-stopped", ({ payload }) => {
+  logDiag("INFO", `mirror: received mirror-stopped req=${payload.requestId}`);
   if (!requests.matchesStopped(payload.requestId)) return;
   if (requests.clear(payload.requestId!)) pending = null;
 });
 
 listen<MirrorErrorEvent>("mirror-error", ({ payload }) => {
+  logDiag("ERROR", `mirror: received mirror-error req=${payload.requestId}: ${payload.message}`);
   if (requests.clear(payload.requestId)) pending = null;
 });
 

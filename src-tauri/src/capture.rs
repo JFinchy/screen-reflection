@@ -1,3 +1,4 @@
+use crate::diag;
 use crate::native_mirror::{self, RendererAccess};
 use objc2::MainThreadMarker;
 use screencapturekit::cv::CVPixelBufferLockFlags;
@@ -86,13 +87,121 @@ struct PreparedCapture {
     config: SCStreamConfiguration,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SelfExclusion<A, W> {
+    Applications(Vec<A>),
+    Windows(Vec<W>),
+    None,
+}
+
+fn resolve_self_exclusion<A, W>(
+    apps: impl IntoIterator<Item = A>,
+    windows: impl FnOnce() -> Vec<W>,
+    current_pid: u32,
+    mut app_pid: impl FnMut(&A) -> i32,
+    mut window_pid: impl FnMut(&W) -> Option<i32>,
+) -> SelfExclusion<A, W> {
+    let Ok(pid) = i32::try_from(current_pid) else {
+        return SelfExclusion::None;
+    };
+    let matched_apps: Vec<A> = apps.into_iter().filter(|a| app_pid(a) == pid).collect();
+    if !matched_apps.is_empty() {
+        return SelfExclusion::Applications(matched_apps);
+    }
+    let matched_windows: Vec<W> = windows()
+        .into_iter()
+        .filter(|w| window_pid(w) == Some(pid))
+        .collect();
+    if !matched_windows.is_empty() {
+        return SelfExclusion::Windows(matched_windows);
+    }
+    SelfExclusion::None
+}
+
+/// Exclude Screen Reflection's own process from display capture so overlapping
+/// the mirror window, guide border strips, or control panel on the framed zone
+/// never produces recursive mirror-in-mirror frames. Application-level
+/// exclusion applies dynamically even when the mirror window is still hidden
+/// during stream preparation.
+fn build_content_filter(
+    content: &SCShareableContent,
+    display: &SCDisplay,
+    current_pid: u32,
+) -> SCContentFilter {
+    match resolve_self_exclusion(
+        content.applications(),
+        || content.windows(),
+        current_pid,
+        SCRunningApplication::process_id,
+        |window| window.owning_application().map(|app| app.process_id()),
+    ) {
+        SelfExclusion::Applications(apps) => {
+            let names: Vec<String> = apps
+                .iter()
+                .map(|app| format!("{}({})", app.application_name(), app.process_id()))
+                .collect();
+            diag::log(
+                "INFO",
+                "capture",
+                format!(
+                    "self-exclusion: Applications({}) [{}]",
+                    apps.len(),
+                    names.join(", ")
+                ),
+            );
+            let app_refs: Vec<&SCRunningApplication> = apps.iter().collect();
+            SCContentFilter::create()
+                .with_display(display)
+                .with_excluding_applications(&app_refs, &[])
+                .build()
+        }
+        SelfExclusion::Windows(windows) => {
+            diag::log(
+                "INFO",
+                "capture",
+                format!("self-exclusion: Windows({}) for pid={current_pid}", windows.len()),
+            );
+            let window_refs: Vec<&SCWindow> = windows.iter().collect();
+            SCContentFilter::create()
+                .with_display(display)
+                .with_excluding_windows(&window_refs)
+                .build()
+        }
+        SelfExclusion::None => {
+            diag::log(
+                "WARN",
+                "capture",
+                format!(
+                    "self-exclusion: None (pid {current_pid} not found in SCShareableContent)"
+                ),
+            );
+            SCContentFilter::create()
+                .with_display(display)
+                .with_excluding_windows(&[])
+                .build()
+        }
+    }
+}
+
 impl PreparedCapture {
     fn new(region: MirrorRegion) -> Result<Self, String> {
-        let display = find_display(region.x, region.y)?;
-        let filter = SCContentFilter::create()
-            .with_display(&display)
-            .with_excluding_windows(&[])
-            .build();
+        if region.width < MIN_CAPTURE_DIMENSION || region.height < MIN_CAPTURE_DIMENSION {
+            let message = format!(
+                "capture region is too small ({:.0}x{:.0}pt); show or enlarge the guide first",
+                region.width, region.height
+            );
+            diag::log("WARN", "capture", &message);
+            return Err(message);
+        }
+        let content = SCShareableContent::get().map_err(|e| {
+            let msg = e.to_string();
+            diag::log("ERROR", "capture", format!("SCShareableContent::get failed: {msg}"));
+            msg
+        })?;
+        let display = find_display(&content, region)?;
+        let df = display.frame();
+        let filter = build_content_filter(&content, &display, std::process::id());
+        let rect = source_rect_for(&display, region.x, region.y, region.width, region.height);
         let config = build_config(
             &display,
             region.x,
@@ -101,6 +210,32 @@ impl PreparedCapture {
             region.height,
             region.scale_factor,
         );
+        diag::log(
+            "INFO",
+            "capture",
+            format!(
+                "prepared capture: display_id={} display_frame=({:.0},{:.0} {:.0}x{:.0}) \
+                 region=({:.1},{:.1} {:.1}x{:.1} @{:.2}x) source_rect=({:.1},{:.1} {:.1}x{:.1}) \
+                 out={}x{} fps={} queue_depth=8",
+                display.display_id(),
+                df.origin.x,
+                df.origin.y,
+                df.size.width,
+                df.size.height,
+                region.x,
+                region.y,
+                region.width,
+                region.height,
+                region.scale_factor,
+                rect.origin.x,
+                rect.origin.y,
+                rect.size.width,
+                rect.size.height,
+                config.width(),
+                config.height(),
+                CAPTURE_FPS,
+            ),
+        );
         Ok(Self { filter, config })
     }
 }
@@ -108,6 +243,7 @@ impl PreparedCapture {
 // Points inset from the guide's true bounds so its own red border line
 // (drawn right at the frame's outer edge) never bleeds into the capture.
 const CAPTURE_INSET: f64 = 4.0;
+const MIN_CAPTURE_DIMENSION: f64 = 32.0;
 const CAPTURE_FPS: u32 = 15;
 // A shared video tile never benefits from more than ~1080p, but a guide
 // drawn on a large/Retina display can otherwise ask ScreenCaptureKit for
@@ -142,19 +278,44 @@ pub fn open_screen_recording_settings() {
         .spawn();
 }
 
-fn find_display(x: f64, y: f64) -> Result<SCDisplay, String> {
-    let content = SCShareableContent::get().map_err(|e| e.to_string())?;
-    content
-        .displays()
-        .into_iter()
-        .find(|d| {
-            let f = d.frame();
-            x >= f.origin.x
-                && x < f.origin.x + f.size.width
-                && y >= f.origin.y
-                && y < f.origin.y + f.size.height
+fn select_display_index(
+    frames: &[(f64, f64, f64, f64)],
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Option<usize> {
+    let cx = x + width / 2.0;
+    let cy = y + height / 2.0;
+    if let Some(idx) = frames.iter().position(|&(fx, fy, fw, fh)| {
+        cx >= fx && cx < fx + fw && cy >= fy && cy < fy + fh
+    }) {
+        return Some(idx);
+    }
+    frames
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &(fx, fy, fw, fh))| {
+            let overlap_w = (x + width).min(fx + fw) - x.max(fx);
+            let overlap_h = (y + height).min(fy + fh) - y.max(fy);
+            (overlap_w > 0.0 && overlap_h > 0.0).then_some((idx, overlap_w * overlap_h))
         })
-        .ok_or_else(|| "no display found under the guide".to_string())
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(idx, _)| idx)
+}
+
+fn find_display(content: &SCShareableContent, region: MirrorRegion) -> Result<SCDisplay, String> {
+    let displays = content.displays();
+    let frames: Vec<(f64, f64, f64, f64)> = displays
+        .iter()
+        .map(|d| {
+            let f = d.frame();
+            (f.origin.x, f.origin.y, f.size.width, f.size.height)
+        })
+        .collect();
+    let idx = select_display_index(&frames, region.x, region.y, region.width, region.height)
+        .ok_or_else(|| "no display found under the guide".to_string())?;
+    Ok(displays.into_iter().nth(idx).expect("index came from displays"))
 }
 
 fn source_rect_for(display: &SCDisplay, x: f64, y: f64, width: f64, height: f64) -> CGRect {
@@ -306,6 +467,19 @@ fn teardown_session(
     mtm: MainThreadMarker,
     previous: CaptureSession,
 ) -> Result<(), String> {
+    diag::log(
+        "INFO",
+        "capture",
+        format!(
+            "teardown_session gen={} req={} mode={}",
+            previous.generation,
+            previous.request_id,
+            match previous.mode {
+                SessionMode::Native => "native",
+                SessionMode::Jpeg => "jpeg",
+            }
+        ),
+    );
     previous.active.store(false, Ordering::Release);
     if let Some(listener) = previous.frame_ack_listener {
         app.unlisten(listener);
@@ -318,6 +492,13 @@ fn teardown_session(
         .stream
         .stop_capture()
         .map_err(|error| error.to_string());
+    if let Err(ref error) = result {
+        diag::log(
+            "WARN",
+            "capture",
+            format!("stop_capture failed during teardown gen={}: {error}", previous.generation),
+        );
+    }
     native_mirror::flush_and_detach(mtm, previous.generation);
     result
 }
@@ -359,6 +540,7 @@ fn start_fresh_capture(
     preference: NativePreference,
     prepared: PreparedCapture,
     mtm: MainThreadMarker,
+    focus_mirror: bool,
 ) -> Result<(), String> {
     let generation = {
         let state = app.state::<CaptureState>();
@@ -374,13 +556,28 @@ fn start_fresh_capture(
             match native_mirror::attach(app, mtm, generation) {
                 Ok(access) => (SessionMode::Native, Some(access)),
                 Err(error) => {
-                    eprintln!("Native mirror setup failed; using JPEG for this session: {error}");
+                    diag::log(
+                        "WARN",
+                        "capture",
+                        format!("Native mirror setup failed; using JPEG for gen={generation}: {error}"),
+                    );
                     (SessionMode::Jpeg, None)
                 }
             }
         }
         _ => (SessionMode::Jpeg, None),
     };
+    diag::log(
+        "INFO",
+        "capture",
+        format!(
+            "start_fresh_capture gen={generation} req={request_id} mode={} focus={focus_mirror}",
+            match mode {
+                SessionMode::Native => "native",
+                SessionMode::Jpeg => "jpeg",
+            }
+        ),
+    );
 
     let active = Arc::new(AtomicBool::new(true));
     let fallback_requested = Arc::new(AtomicBool::new(false));
@@ -457,6 +654,7 @@ fn start_fresh_capture(
             );
             let callback_active = Arc::clone(&active);
             let callback_channel = channel.clone();
+            let jpeg_stats = Mutex::new((0u64, 0u64, std::time::Instant::now()));
             stream.add_output_handler(
                 move |sample: CMSampleBuffer, of_type: SCStreamOutputType| {
                     if !matches!(of_type, SCStreamOutputType::Screen)
@@ -478,8 +676,29 @@ fn start_fresh_capture(
                         frame_in_flight.store(false, Ordering::Release);
                         return;
                     }
+                    let byte_len = bytes.len();
                     if callback_channel.send(Response::new(bytes)).is_err() {
                         frame_in_flight.store(false, Ordering::Release);
+                        return;
+                    }
+                    if let Ok(mut stats) = jpeg_stats.lock() {
+                        stats.0 += 1;
+                        stats.1 += byte_len as u64;
+                        if stats.0 == 1
+                            || stats.0 % 30 == 0
+                            || stats.2.elapsed() >= std::time::Duration::from_secs(5)
+                        {
+                            diag::log(
+                                "INFO",
+                                "capture",
+                                format!(
+                                    "jpeg sent frames={} last_bytes={byte_len} total_kb={}",
+                                    stats.0,
+                                    stats.1 / 1024
+                                ),
+                            );
+                            stats.2 = std::time::Instant::now();
+                        }
                     }
                 },
                 SCStreamOutputType::Screen,
@@ -509,6 +728,11 @@ fn start_fresh_capture(
     // renderer mutex is held. Runtime fallback only schedules asynchronously,
     // so a native callback never waits for this main thread.
     if let Err(error) = stream.start_capture() {
+        diag::log(
+            "ERROR",
+            "capture",
+            format!("stream.start_capture failed gen={generation}: {error}"),
+        );
         cleanup_unpublished_session(
             app,
             mtm,
@@ -521,6 +745,11 @@ fn start_fresh_capture(
         );
         return Err(error.to_string());
     }
+    diag::log(
+        "INFO",
+        "capture",
+        format!("stream.start_capture succeeded gen={generation}"),
+    );
 
     // Publish only a completely started session. If a future re-entrant caller
     // invalidated this generation during startup, stop this stream outside the
@@ -580,9 +809,17 @@ fn start_fresh_capture(
 
     if generation_is_current(app, generation) {
         if let Some(mirror) = app.get_webview_window("mirror") {
-            let _ = mirror.set_size(LogicalSize::new(region.width, region.height));
-            let _ = mirror.show();
-            let _ = mirror.set_focus();
+            let size_res = mirror.set_size(LogicalSize::new(region.width, region.height));
+            let show_res = mirror.show();
+            let focus_res = if focus_mirror { mirror.set_focus() } else { Ok(()) };
+            diag::log(
+                "INFO",
+                "capture",
+                format!(
+                    "mirror window updated gen={generation} size={:.0}x{:.0} set_size={size_res:?} show={show_res:?} focus={focus_mirror}:{focus_res:?}",
+                    region.width, region.height
+                ),
+            );
         }
         // The native layer was framed at attach time, before this resize/show.
         native_mirror::sync_layer_frame(mtm, generation);
@@ -634,6 +871,11 @@ fn request_runtime_fallback(
     {
         return;
     }
+    diag::log(
+        "WARN",
+        "capture",
+        format!("request_runtime_fallback gen={generation}: {diagnostic}"),
+    );
     native_mirror::disable_renderer(renderer_access);
 
     let handle = app.clone();
@@ -643,7 +885,11 @@ fn request_runtime_fallback(
         // There is no safe off-main UI teardown alternative. This can only
         // occur while the event loop is disappearing; explicit stop still
         // remains generation-safe if the loop is running again.
-        eprintln!("Could not schedule native mirror JPEG fallback: {error}");
+        diag::log(
+            "ERROR",
+            "capture",
+            format!("Could not schedule native mirror JPEG fallback: {error}"),
+        );
     }
 }
 
@@ -721,11 +967,16 @@ fn restart_with_jpeg(app: &AppHandle, failed_generation: u64, diagnostic: String
         NativePreference::ForceJpeg,
         prepared,
         mtm,
+        false,
     ) {
         fallback_failed(app, &request_id, &diagnostic, error);
         return;
     }
-    eprintln!("Native mirror failed ({diagnostic}); restarted with JPEG rendering");
+    diag::log(
+        "WARN",
+        "capture",
+        format!("Native mirror failed ({diagnostic}); restarted with JPEG rendering"),
+    );
 }
 
 /// ScreenCaptureKit reports unexpected terminal errors on its delegate queue.
@@ -741,12 +992,21 @@ fn request_terminal_cleanup(
     if !active.swap(false, Ordering::AcqRel) {
         return;
     }
+    diag::log(
+        "ERROR",
+        "capture",
+        format!("SCK terminal error callback gen={generation} req={request_id}: {diagnostic}"),
+    );
     let handle = app.clone();
     let request_id = request_id.to_string();
     if let Err(error) = app.run_on_main_thread(move || {
         handle_terminal_stream_error(&handle, generation, request_id, diagnostic);
     }) {
-        eprintln!("Could not schedule terminal capture cleanup: {error}");
+        diag::log(
+            "ERROR",
+            "capture",
+            format!("Could not schedule terminal capture cleanup: {error}"),
+        );
     }
 }
 
@@ -757,7 +1017,11 @@ fn handle_terminal_stream_error(
     diagnostic: String,
 ) {
     let Some(mtm) = MainThreadMarker::new() else {
-        eprintln!("Terminal capture cleanup was not scheduled on the main thread");
+        diag::log(
+            "ERROR",
+            "capture",
+            "Terminal capture cleanup was not scheduled on the main thread",
+        );
         return;
     };
     let is_current = {
@@ -784,6 +1048,11 @@ fn handle_terminal_stream_error(
         Some(error) => format!("{diagnostic}; capture cleanup also failed: {error}"),
         None => diagnostic,
     };
+    diag::log(
+        "ERROR",
+        "capture",
+        format!("handle_terminal_stream_error req={request_id}: {message}"),
+    );
     emit_mirror_error(app, request_id, message);
 }
 
@@ -798,6 +1067,11 @@ pub fn start_mirror(
     height: f64,
     scale_factor: f64,
 ) -> Result<(), String> {
+    diag::log(
+        "INFO",
+        "capture",
+        format!("start_mirror req={request_id} rect=({x:.1},{y:.1} {width:.1}x{height:.1} @{scale_factor:.2}x)"),
+    );
     let mtm = main_thread_marker()?;
     let region = MirrorRegion {
         x,
@@ -827,6 +1101,7 @@ pub fn start_mirror(
         NativePreference::Auto,
         prepared,
         mtm,
+        true,
     );
     if result.is_err() {
         hide_mirror(&app);
@@ -880,6 +1155,14 @@ pub fn update_mirror_region(
         && (region.height - latest_applied_region.height).abs() <= 2.0
         && region.scale_factor == latest_applied_region.scale_factor;
     if near_identical {
+        diag::log(
+            "DEBUG",
+            "capture",
+            format!(
+                "update_mirror_region skipped (near_identical) req={request_id} gen={generation} \
+                 size={width:.1}x{height:.1}"
+            ),
+        );
         if let Some(mirror) = app.get_webview_window("mirror") {
             let _ = mirror.set_size(LogicalSize::new(width, height));
         }
@@ -887,21 +1170,64 @@ pub fn update_mirror_region(
         return Ok(());
     }
 
+    diag::log(
+        "INFO",
+        "capture",
+        format!(
+            "update_mirror_region restarting req={request_id} old=({:.1},{:.1} {:.1}x{:.1} @{:.2}x) \
+             new=({:.1},{:.1} {:.1}x{:.1} @{:.2}x)",
+            latest_applied_region.x,
+            latest_applied_region.y,
+            latest_applied_region.width,
+            latest_applied_region.height,
+            latest_applied_region.scale_factor,
+            region.x,
+            region.y,
+            region.width,
+            region.height,
+            region.scale_factor,
+        ),
+    );
+
     let prepared = PreparedCapture::new(region)?;
     let invalidated = invalidate_session(&app, Some(request_id.clone()));
     let Some(previous) = invalidated.previous else {
         return Ok(());
     };
-    teardown_session(&app, mtm, previous)?;
+    if let Err(err) = teardown_session(&app, mtm, previous) {
+        diag::log(
+            "ERROR",
+            "capture",
+            format!("update_mirror_region teardown failed req={request_id}: {err}"),
+        );
+        let _ = invalidate_session_for_request(&app, &request_id);
+        hide_mirror(&app);
+        emit_mirror_error(&app, request_id, err.clone());
+        return Err(err);
+    }
     let preference = match mode {
         SessionMode::Native => NativePreference::Auto,
         SessionMode::Jpeg => NativePreference::ForceJpeg,
     };
-    start_fresh_capture(&app, channel, request_id, region, preference, prepared, mtm)
+    if let Err(err) =
+        start_fresh_capture(&app, channel, request_id.clone(), region, preference, prepared, mtm, false)
+    {
+        diag::log(
+            "ERROR",
+            "capture",
+            format!("update_mirror_region restart failed req={request_id}: {err}"),
+        );
+        let _ = invalidate_session_for_request(&app, &request_id);
+        hide_mirror(&app);
+        emit_mirror_error(&app, request_id, err.clone());
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[tauri::command]
 pub fn stop_mirror(app: AppHandle, request_id: String) -> Result<(), String> {
+    diag::log("INFO", "capture", format!("stop_mirror req={request_id}"));
     let mtm = main_thread_marker()?;
     // A delayed stop for an old request must never tear down its replacement.
     // The identity check and invalidation happen under one lock acquisition.
@@ -941,6 +1267,7 @@ fn finish_stop(
 }
 
 pub fn stop_capture(app: &AppHandle) -> Result<(), String> {
+    diag::log("INFO", "capture", "stop_capture (window close)");
     let mtm = main_thread_marker()?;
     let invalidated = invalidate_session(app, None);
     finish_stop(app, mtm, invalidated)
@@ -948,7 +1275,9 @@ pub fn stop_capture(app: &AppHandle) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::acknowledgement_matches;
+    use super::{
+        acknowledgement_matches, resolve_self_exclusion, select_display_index, SelfExclusion,
+    };
 
     #[test]
     fn jpeg_acknowledgements_are_scoped_to_their_request() {
@@ -962,5 +1291,86 @@ mod tests {
         ));
         assert!(!acknowledgement_matches("null", "request-42"));
         assert!(!acknowledgement_matches("not-json", "request-42"));
+    }
+
+    #[test]
+    fn self_exclusion_prefers_matching_application_without_scanning_windows() {
+        let result = resolve_self_exclusion(
+            [(100, "other"), (4242, "self"), (4242, "self-dup")],
+            || -> Vec<(u32, Option<i32>)> {
+                panic!("windows() should not be queried when matching application exists")
+            },
+            4242,
+            |app| app.0,
+            |win| win.1,
+        );
+        assert_eq!(
+            result,
+            SelfExclusion::Applications(vec![(4242, "self"), (4242, "self-dup")])
+        );
+    }
+
+    #[test]
+    fn self_exclusion_falls_back_to_matching_windows_when_app_is_missing() {
+        let result = resolve_self_exclusion(
+            [(100, "other"), (200, "another")],
+            || vec![(1, Some(100)), (2, Some(4242)), (3, None), (4, Some(4242))],
+            4242,
+            |app| app.0,
+            |win| win.1,
+        );
+        assert_eq!(
+            result,
+            SelfExclusion::Windows(vec![(2, Some(4242)), (4, Some(4242))])
+        );
+    }
+
+    #[test]
+    fn self_exclusion_returns_none_when_unmatched_or_pid_overflows() {
+        let unmatched = resolve_self_exclusion(
+            [(100, "other")],
+            || vec![(1, Some(100)), (2, None)],
+            4242,
+            |app| app.0,
+            |win| win.1,
+        );
+        assert_eq!(unmatched, SelfExclusion::None);
+
+        let overflow = resolve_self_exclusion(
+            [(100, "other")],
+            || -> Vec<(u32, Option<i32>)> {
+                panic!("windows() should not be queried when PID overflows i32")
+            },
+            u32::MAX,
+            |app| app.0,
+            |win| win.1,
+        );
+        assert_eq!(overflow, SelfExclusion::None);
+    }
+
+    #[test]
+    fn display_selection_prefers_center_and_falls_back_to_largest_overlap() {
+        let displays = [(0.0, 0.0, 1800.0, 1169.0), (1800.0, 0.0, 1920.0, 1080.0)];
+
+        // Center on secondary display even though top-left edge starts on primary.
+        assert_eq!(
+            select_display_index(&displays, 1750.0, 100.0, 400.0, 300.0),
+            Some(1)
+        );
+        // Top-left slightly above primary display top edge; center is still on primary.
+        assert_eq!(
+            select_display_index(&displays, 200.0, -20.0, 400.0, 300.0),
+            Some(0)
+        );
+        // Center off-screen above displays, but bottom overlaps secondary display most.
+        assert_eq!(
+            select_display_index(&displays, 1750.0, -250.0, 400.0, 300.0),
+            Some(1)
+        );
+        // Completely off all displays.
+        assert_eq!(
+            select_display_index(&displays, 5000.0, 5000.0, 400.0, 300.0),
+            None
+        );
     }
 }

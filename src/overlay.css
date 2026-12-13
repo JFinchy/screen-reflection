@@ -1,3 +1,11 @@
+:root {
+  --frame-color: #ff453a;
+}
+
+body.is-live {
+  --frame-color: #30d158;
+}
+
 html,
 body {
   margin: 0;
@@ -10,7 +18,9 @@ body {
 
 #line {
   position: fixed;
-  background: #ff3b30;
+  background: var(--frame-color);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5);
+  transition: background-color 160ms ease;
 }
 
 .role-top #line,
@@ -39,14 +49,74 @@ body {
   right: 0;
 }
 
+/* Corner L-cap affordances on top & bottom strips */
+.cap {
+  display: none;
+  position: fixed;
+  width: 14px;
+  height: 5px;
+  background: var(--frame-color);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5);
+  transition: background-color 160ms ease;
+}
+
+.role-top .cap,
+.role-bottom .cap {
+  display: block;
+}
+
+.role-top .cap {
+  top: 0;
+}
+.role-bottom .cap {
+  bottom: 0;
+}
+.cap.start {
+  left: 0;
+  border-bottom-right-radius: 2px;
+}
+.cap.end {
+  right: 0;
+  border-bottom-left-radius: 2px;
+}
+.role-bottom .cap.start {
+  border-bottom-right-radius: 0;
+  border-top-right-radius: 2px;
+}
+.role-bottom .cap.end {
+  border-bottom-left-radius: 0;
+  border-top-left-radius: 2px;
+}
+
 #label {
   position: fixed;
-  top: 2px;
-  left: 6px;
-  background: #ff3b30;
-  color: #fff;
-  font: 600 10px/1.4 -apple-system, sans-serif;
-  padding: 1px 6px;
-  border-radius: 4px;
+  top: 4px;
+  left: 8px;
+  background: rgba(16, 18, 23, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: #f8fafc;
+  font: 600 10.5px/1 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+  font-variant-numeric: tabular-nums;
+  padding: 3px 8px;
+  border-radius: 6px;
   white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+
+#label[hidden] {
+  display: none;
+}
+
+.pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--frame-color);
+  flex-shrink: 0;
+  transition: background-color 160ms ease;
 }

@@ -1,7 +1,7 @@
 # Handoff: Screen Reflection — native mirror work
 
 **Audience:** a fresh reviewer/implementer agent (originally prepared for a Gemini agent).
-**Repo:** `JFinchy/screen-reflection`, branch `turbot` (11 commits ahead of `origin/turbot`, HEAD `f81c377`, plus uncommitted self-capture exclusion changes in `src-tauri/src/capture.rs`).
+**Repo:** `JFinchy/screen-reflection`, branch `turbot` (synced with `origin/turbot`).
 **Machine context:** macOS 26.2, Apple Silicon, Command Line Tools only (no full Xcode), 3600×2338 @2x primary display.
 
 ---
@@ -48,11 +48,16 @@ Other key pieces:
 
 - Capture is **15 fps, queueDepth 8** in both modes (see §5 for why).
 - Sessions are **generation + request-ID scoped** end-to-end (Rust state, frontend gate in `src/mirrorRequestGate.ts`, tests in `tests/mirrorRequestGate.test.ts`). Stale completions/errors/ACKs from superseded sessions are ignored.
-- Region changes **restart the capture session** instead of calling `update_configuration` (see §5.4). Near-identical regions (≤2pt jitter) skip work entirely.
-- `PreparedCapture::new` excludes Screen Reflection's own process via `with_excluding_applications` matched by `std::process::id()` (with an own-PID `with_excluding_windows` fallback) so the mirror window, guide strips, and control panel are excluded from capture.
+- Region changes **restart the capture session** instead of calling `update_configuration` (see §5.4). Near-identical regions (≤2pt jitter) skip work entirely. Failed restarts now invalidate, hide the mirror window, and emit `mirror-error` rather than leaving a black window open; restarts also avoid stealing keyboard focus (`focus_mirror = false`), and `find_display` matches by guide center with largest-overlap fallback.
+- `PreparedCapture::new` excludes Screen Reflection's own process via `with_excluding_applications` matched by `std::process::id()` (with an own-PID `with_excluding_windows` fallback) so the mirror window, guide strips, and control panel are excluded from capture, and rejects degenerate `<32pt` regions.
+- Clicking **Start Mirroring** when the guide is hidden auto-shows the guide first; `readFrameRect()` returns `null` when the guide is hidden or collapsed (`<= BORDER * 2`).
+- `src-tauri/src/native_mirror.rs` attaches the backing layer before `setWantsLayer(true)` per Apple's layer-hosting contract.
+- `src-tauri/src/snap.rs` checks Accessibility via `AXIsProcessTrusted()`, queries `SCShareableContent` first for `list_target_windows` and `get_window_bounds` (eliminating the 6.7s `osascript` startup stall and letting **Fit Guide to App** work without Accessibility), and falls back to `System Events` when needed.
+- Persistent diagnostics log to `~/Library/Logs/Screen Reflection/screen-reflection.log` (`src-tauri/src/diag.rs`, plus `log_frontend` Tauri command) as well as `stderr`.
+- **UI & icons:** Redesigned control panel (`index.html`, `src/styles.css`, `src/main.ts`, `372×580` in `tauri.conf.json`) as a Compact Studio HUD (adaptive dark/light, hero Start/Stop CTA with timer, header Guide toggle + Ready/Live pill, Capture Zone card with live pixel telemetry, Match App card with Fit Guide / Snap App), upgraded guide overlay (`overlay.html`, `src/overlay.css`, `src/overlay.ts`: contrast halo, corner L-caps, frosted dimension pill, coral→emerald live state), and updated macOS squircle `icon.icns` / PNGs / `tray-icon.png` / `src/assets/app-icon.png`. Closing Controls hides `"main"` instead of destroying it, and macOS `RunEvent::Reopen` (Dock icon click) always unminimizes, shows, and focuses Controls.
 - A first-frame **watchdog** (in-callback check + a timer thread) restarts a session on the JPEG path if the native renderer produces no frame within ~2.5s of stream start.
 - Native UI objects (`NSView`, display layer, renderer) are **main-thread-only**, owned in a `thread_local!` in `src-tauri/src/native_mirror.rs`. The SCK callback thread touches only a mutex-guarded raw renderer pointer (`RendererAccess`, narrowly `unsafe Send` justified by Apple's documented background-enqueue contract for `sampleBufferRenderer`).
-- Guide geometry sync is coalesced in `src/main.ts` (50ms, one in flight, bounded retries with backoff).
+- Guide geometry sync uses a 200ms trailing debounce in `src/main.ts` (one in flight, bounded retries with backoff) so dragging the guide border waits for drag-settle before restarting SCK.
 
 Key files: `src-tauri/src/capture.rs` (sessions/lifecycle), `src-tauri/src/native_mirror.rs` (native rendering), `src/mirror.ts` (canvas fallback + request handling), `src/main.ts` (control panel), `src/mirrorRequestGate.ts`, `src/frame.ts`, `src-tauri/tauri.conf.json`.
 
@@ -78,10 +83,9 @@ Process note: most implementation was delegated to sub-agents with independent r
 
 ## 4. Current verified state
 
-- `cargo test`: 6 passed (3 existing + 3 unit tests for self-capture exclusion selection). `npm test`: 4 passed. TypeScript/Vite build: clean.
-- Signed app bundle builds and `codesign --verify` passes (see §5.1 for signing).
-- **Live-verified on this machine (as of `b44dd36`):** mirror is no longer black; frames update continuously while content changes inside the guide; a region change (960pt → 720p preset) restarted cleanly (mirror resized 960×540 → 640×360) and updates continued afterward. Verified via screenshots of the mirror window following panel/window motion inside the guide.
-- Self-capture exclusion in `src-tauri/src/capture.rs` is unit-tested and ready for live overlap verification via a locally signed build.
+- `cargo test`: 9 passed (3 existing + 3 self-capture exclusion tests + 1 center/overlap display selection test + 2 `snap` target window frame selection tests). `npm test`: 4 passed. TypeScript/Vite build: clean.
+- Signed app bundle builds via `npm run install:local`, `codesign --verify` passes, and `/Applications/Screen Reflection.app` is reinstalled with the same local signing identity (preserving the Screen Recording TCC grant) — including the new app/tray icons, Studio HUD control panel, upgraded guide overlay, SCK-first `Fit Guide` & app list, 200ms drag-restart debounce, and persistent logging (`~/Library/Logs/Screen Reflection/screen-reflection.log`).
+- **Live-verified on this machine (as of `b44dd36` + earlier log run):** native mirror (`370/370` frames, `0` drops), auto-show guide, and self-capture exclusion (`Applications(1) [Screen Reflection]`) all ran cleanly; new UI, icons, SCK `Fit Guide`, 200ms drag debounce, and Dock-icon Reopen Controls behavior are installed to `/Applications/Screen Reflection.app` for live verification.
 - Not yet verified by the user in an actual Slack share for smoothness/latency feel. Still 15 fps.
 
 ---
@@ -112,9 +116,9 @@ Start/stop completion was reported on event *delivery*, not actual Rust start; s
 
 ## 6. Open issues / next steps
 
-1. **Multiple/recursive renderings of the mirror in itself (implemented in working tree, pending live overlap verification).** `PreparedCapture::new` now resolves Screen Reflection's own `SCRunningApplication` by `std::process::id()` and passes it to `with_excluding_applications(&app_refs, &[])` (falling back to own-PID `with_excluding_windows` if needed). Application-level exclusion applies dynamically even when the mirror window is still hidden at prepare time, and also excludes the guide strips and control panel. Verify live by building a locally signed bundle and dragging the mirror window over the guide region to confirm no nested mirror-in-mirror frames appear.
+1. **Multiple/recursive renderings of the mirror in itself + hidden-guide/black-screen fixes (implemented in working tree and installed to `/Applications/Screen Reflection.app`, pending live verification).** `PreparedCapture::new` excludes Screen Reflection's own `SCRunningApplication` by `std::process::id()`; `readFrameRect()` checks visibility/minimum bounds and `startMirroring()` auto-shows the guide if hidden; failed `update_mirror_region` restarts hide the mirror and emit `mirror-error`; `native_mirror::attach` calls `setLayer` before `setWantsLayer(true)`. Live-test overlap, auto-show, and snap app discovery, and inspect `~/Library/Logs/Screen Reflection/screen-reflection.log` if anything misbehaves.
 2. **Smoothness in a real Slack share is unproven.** Still 15 fps by design (one variable at a time). Next experiment: 30 fps native path, measuring CPU, WindowServer cost, latency. 60 fps unlikely to help Slack.
-3. **Region-change restart friction.** Guide drags now restart the stream per coalesced update — expect brief flicker mid-drag. Consider debouncing restarts to drag-settle, or revisit `update_configuration` root cause with a minimal repro against macOS 26.
+3. **Region-change restart friction (200ms trailing drag-debounce implemented, pending live feel check).** `src/main.ts` now debounces `update_mirror_region` to 200ms of drag-settle instead of firing every 50ms mid-drag. Revisit `update_configuration` root cause with a minimal repro against macOS 26 only if drag-settle restarts still feel intrusive.
 4. **Judge the architecture (see §7)** — this is the main thing the next agent is being asked to challenge.
 5. Cross-display guide moves: restart path recreates the filter for the display under the guide, so this should now work; needs a live two-display test.
 6. macOS 12.3–13: JPEG fallback only; `update_configuration` unavailable there (crate gates it to 14+), but region changes now restart, which should cover it. Untested on old OS versions; also see the `screencapturekit` 12.3-vs-13 discrepancy in §5.6.
@@ -154,13 +158,19 @@ npm run build
 # Unsigned/plain bundle (breaks the Screen Recording grant identity — see §5.1)
 npm run tauri build -- --bundles app --no-sign
 
-# Local signed build that PRESERVES the grant on this machine (identity is
-# machine-local; substitute your own — never commit it):
+# Local signed build + install to /Applications that PRESERVES the grant on
+# this machine (uses MACOS_SIGNING_IDENTITY or auto-detects a single local
+# Keychain identity — never commit a personal identity):
+npm run install:local
+# Add -- --reset-tcc once if replacing an older ad-hoc build's stale TCC row:
+npm run install:local -- --reset-tcc
+
+# Equivalent manual signed build + verify:
 npm run tauri build -- --bundles app --config '{"bundle":{"createUpdaterArtifacts":false,"macOS":{"signingIdentity":"<Local Signing Identity>"}}}'
 codesign --verify --deep --strict "src-tauri/target/release/bundle/macos/Screen Reflection.app"
 ```
 
-Notes: `scripts/find-identity` equivalent is `security find-identity -v -p codesigning`. After any unsigned rebuild, the grant must be reset (`tccutil reset ScreenCapture com.jacobfinch.screen-reflection`) and re-added for the exact binary launched. Launch the `/Applications` copy, not bare `target/` binaries, when testing permissions. stderr of a Finder-launched app goes nowhere — launch the bundled executable from a terminal with redirection when you need the app's `eprintln!` diagnostics.
+Notes: `scripts/find-identity` equivalent is `security find-identity -v -p codesigning`. After any unsigned rebuild, the grant must be reset (`tccutil reset ScreenCapture com.jacobfinch.screen-reflection`) and re-added for the exact binary launched. Launch the `/Applications` copy, not bare `target/` binaries, when testing permissions. Persistent logs (Rust + frontend) are written to `~/Library/Logs/Screen Reflection/screen-reflection.log` (and rotated to `screen-reflection.prev.log` at 2 MiB), as well as echoed to `stderr`.
 
 ---
 
