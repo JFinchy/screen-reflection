@@ -1,7 +1,7 @@
 # Handoff: Screen Reflection — native mirror work
 
 **Audience:** a fresh reviewer/implementer agent (originally prepared for a Gemini agent).
-**Repo:** `JFinchy/screen-reflection`, branch `turbot` (9 commits ahead of `origin/turbot`, working tree should be clean at `073af3d` plus this file's latest update).
+**Repo:** `JFinchy/screen-reflection`, branch `turbot` (11 commits ahead of `origin/turbot`, HEAD `f81c377`, plus uncommitted self-capture exclusion changes in `src-tauri/src/capture.rs`).
 **Machine context:** macOS 26.2, Apple Silicon, Command Line Tools only (no full Xcode), 3600×2338 @2x primary display.
 
 ---
@@ -49,6 +49,7 @@ Other key pieces:
 - Capture is **15 fps, queueDepth 8** in both modes (see §5 for why).
 - Sessions are **generation + request-ID scoped** end-to-end (Rust state, frontend gate in `src/mirrorRequestGate.ts`, tests in `tests/mirrorRequestGate.test.ts`). Stale completions/errors/ACKs from superseded sessions are ignored.
 - Region changes **restart the capture session** instead of calling `update_configuration` (see §5.4). Near-identical regions (≤2pt jitter) skip work entirely.
+- `PreparedCapture::new` excludes Screen Reflection's own process via `with_excluding_applications` matched by `std::process::id()` (with an own-PID `with_excluding_windows` fallback) so the mirror window, guide strips, and control panel are excluded from capture.
 - A first-frame **watchdog** (in-callback check + a timer thread) restarts a session on the JPEG path if the native renderer produces no frame within ~2.5s of stream start.
 - Native UI objects (`NSView`, display layer, renderer) are **main-thread-only**, owned in a `thread_local!` in `src-tauri/src/native_mirror.rs`. The SCK callback thread touches only a mutex-guarded raw renderer pointer (`RendererAccess`, narrowly `unsafe Send` justified by Apple's documented background-enqueue contract for `sampleBufferRenderer`).
 - Guide geometry sync is coalesced in `src/main.ts` (50ms, one in flight, bounded retries with backoff).
@@ -77,9 +78,10 @@ Process note: most implementation was delegated to sub-agents with independent r
 
 ## 4. Current verified state
 
-- `cargo test`: 3 passed. `npm test`: 4 passed. TypeScript/Vite build: clean.
+- `cargo test`: 6 passed (3 existing + 3 unit tests for self-capture exclusion selection). `npm test`: 4 passed. TypeScript/Vite build: clean.
 - Signed app bundle builds and `codesign --verify` passes (see §5.1 for signing).
-- **Live-verified on this machine:** mirror is no longer black; frames update continuously while content changes inside the guide; a region change (960pt → 720p preset) restarted cleanly (mirror resized 960×540 → 640×360) and updates continued afterward. Verified via screenshots of the mirror window following panel/window motion inside the guide.
+- **Live-verified on this machine (as of `b44dd36`):** mirror is no longer black; frames update continuously while content changes inside the guide; a region change (960pt → 720p preset) restarted cleanly (mirror resized 960×540 → 640×360) and updates continued afterward. Verified via screenshots of the mirror window following panel/window motion inside the guide.
+- Self-capture exclusion in `src-tauri/src/capture.rs` is unit-tested and ready for live overlap verification via a locally signed build.
 - Not yet verified by the user in an actual Slack share for smoothness/latency feel. Still 15 fps.
 
 ---
@@ -110,7 +112,7 @@ Start/stop completion was reported on event *delivery*, not actual Rust start; s
 
 ## 6. Open issues / next steps
 
-1. **Multiple/recursive renderings of the mirror in itself (user-reported, current).** When the mirror window overlaps the guide region, it captures itself, producing nested mirror-in-mirror images (clearly visible in testing). The capture filter currently excludes **no** windows (`with_excluding_windows(&[])`). Evaluate: excluding the mirror window (find its `SCWindow` via `SCShareableContent`) and/or the guide strips from the filter; excluding own-app windows generally; impacts on the feedback loop (a self-capturing mirror also generates endless frames/CPU while overlapped). Decide UX guidance (move mirror out of guide) vs code exclusion.
+1. **Multiple/recursive renderings of the mirror in itself (implemented in working tree, pending live overlap verification).** `PreparedCapture::new` now resolves Screen Reflection's own `SCRunningApplication` by `std::process::id()` and passes it to `with_excluding_applications(&app_refs, &[])` (falling back to own-PID `with_excluding_windows` if needed). Application-level exclusion applies dynamically even when the mirror window is still hidden at prepare time, and also excludes the guide strips and control panel. Verify live by building a locally signed bundle and dragging the mirror window over the guide region to confirm no nested mirror-in-mirror frames appear.
 2. **Smoothness in a real Slack share is unproven.** Still 15 fps by design (one variable at a time). Next experiment: 30 fps native path, measuring CPU, WindowServer cost, latency. 60 fps unlikely to help Slack.
 3. **Region-change restart friction.** Guide drags now restart the stream per coalesced update — expect brief flicker mid-drag. Consider debouncing restarts to drag-settle, or revisit `update_configuration` root cause with a minimal repro against macOS 26.
 4. **Judge the architecture (see §7)** — this is the main thing the next agent is being asked to challenge.
@@ -170,3 +172,26 @@ Obtained via Gemini CLI (read-only/plan mode) against this handoff + `capture.rs
 - **Recursive renderings — root cause & fix:** `PreparedCapture::new` builds the filter with `.with_excluding_windows(&[])`. Fix: fetch own-PID windows from `SCShareableContent` (`std::process::id()`) and pass them to `with_excluding_windows`, making the mirror/guide transparent to capture. Highest-ROI next fix.
 - **`update_configuration` stall revisited:** Gemini hypothesizes the stall is the renderer holding sample buffers/IOSurfaces, starving SCK's pool — and suggests testing `flush()` on the renderer immediately before `update_configuration` to force release, instead of (or before) the restart workaround. Worth an experiment; note our DisplayImmediately change already targets surface release, yet the stall reproduced around update calls.
 - **Occlusion stalls:** if the mirror window is fully occluded, CoreAnimation may pause the display layer's presentation loop (frozen for Slack viewers). Suggested investigation: whether a pure `CAMetalLayer` presenting IOSurfaces directly bypasses occlusion suspension.
+
+---
+
+## 9. Pitfalls encountered — do not repeat these
+
+Hard-won lessons from the debugging rounds (§5). Each of these burned significant time:
+
+1. **Unsigned rebuilds silently invalidate Screen Recording permission.** Ad-hoc/linker-signed binaries get a new CDHash (and random `screen_reflection-<hash>` identifier) per build; macOS TCC then ignores the existing enabled Settings row, re-prompts every time, and the `+` picker refuses to add a "duplicate" same-bundle-ID app. Fix: stable local signing identity + canonical install path (`/Applications`) + one-time `tccutil reset`. Never test permissions with bare `target/` binaries.
+2. **Never launch the app while the Mac is locked/asleep.** The instance starts but its webviews are suspended: UI stuck on "Starting…" forever, windows land on an unreadable Space. Relaunch fresh after unlock instead of debugging the zombie.
+3. **`frame_status()` lies by omission.** `screencapturekit` 8.0.1 returns `None` for frame status on macOS 26 samples. Gating enqueue on `Started|Complete` silently drops *every* frame (black mirror, no error, no fallback). Only drop `Blank/Suspended/Stopped` (and `Idle` after first frame).
+4. **`apple-cf`'s `CMTime::is_indefinite()` tests the wrong flag bit** (`0x2` = HasBeenRounded; real Indefinite is `0x10`). It rejects ordinary rounded timestamps. Validate raw CMTime flags (Valid `0x1`, implied-value mask `0x1c`) and use a µs timescale for host-time conversion.
+5. **`queueDepth(1)` starves the stream.** Exactly one callback ever arrives. Use depth 8 (Apple default); consumers must drop frames when busy instead of relying on a tiny queue for latency.
+6. **`update_configuration` stalls delivery.** Called right after start (our post-start reconcile), callbacks stopped after ~3 frames every session; with it disabled, callbacks flowed continuously. Workaround in place: tolerance-based skip + session restart. Also beware exact-float region equality as a skip condition — guide reads round differently (y=314 vs 315) and silently defeat the skip; compare with tolerance.
+7. **Cargo config discovery is cwd-based.** `src-tauri/.cargo/config.toml` is ignored when running Cargo from the repo root (Swift rpath missing → test binary aborts with `libswift_Concurrency` not loaded; wrong deployment target). The config now lives at the repo root — don't move it back. Related trap: a "passing" `cargo test` whose lib tests pass while the bin test target aborts during dyld load. Check exit status and that *all* targets ran.
+8. **Tauri silently targets macOS 10.13** unless `bundle.macOS.minimumSystemVersion` is set (now 12.3). Separately, `screencapturekit` 8.0.1's Swift bridge declares macOS 13 despite the crate advertising 12.3 — don't claim 12.3 support from a successful build.
+9. **Occlusion invalidates tests.** ScreenCaptureKit only delivers frames on visible pixel changes. Wiggling a window that is behind a fullscreen app, or behind the mirror window itself, changes nothing and looks exactly like a frozen stream. For valid tests: bring the moving window frontmost, inside the guide, and move the mirror window out of the guide. Likewise, a mirror window overlapping the guide captures itself (recursion + endless change-driven frames).
+10. **The native layer's opaque black background makes "no video" indistinguishable from "black video."** Always instrument (callback counts, enqueue counts, drop reasons) when diagnosing a black/frozen mirror; don't guess from appearance.
+11. **`objc2` AppKit/AVFoundation types are `!Send + !Sync`.** Never store `Retained<NSView>`/layer/renderer in Tauri managed state or capture them in the SCK callback. Ownership model: main-thread `thread_local!` owner + mutex-guarded raw pointer for the callback (~`RendererAccess`). Also: `AppHandle::run_on_main_thread` *queues* work — synchronously waiting on it from the main thread deadlocks. Current Tauri commands already run on the main thread; rely on that explicitly.
+12. **Tauri `Channel` delivers into the invoking webview's context**, and payloads >1KiB take a fetch round-trip (not zero-copy). The mirror window must invoke `start_mirror` itself. For the JPEG path, an end-to-end paint ACK gate is essential — without it the webview IPC queue grows unboundedly and latency runs away (the original stutter bug).
+13. **Finder-launched apps lose `eprintln!`.** For diagnostics, launch the bundled executable from a terminal with stderr redirected to a file. GUI-launched stderr goes nowhere.
+14. **Automation quirks (if you drive the UI):** the first accessibility read after launch often times out — retry once before concluding anything; element indexes go stale after any UI change; synthetic drags on native titlebars are often no-ops (use AppleScript `set position` to move windows in tests); windows on other Spaces are unreadable until shown there.
+15. **Checkpoint commits before long multi-agent runs.** Two sub-agents were killed mid-task by OpenCode Go usage limits (5-hour and weekly). The `4bd52c4` checkpoint is what saved that work. Commit early, commit often, keep the tree clean between stages.
+16. **Sample timestamps are not where you think, in either direction.** SCK output PTS turned out to be host-time-valued (1e9 timescale), yet frames still needed `DisplayImmediately` to release surfaces promptly. Don't assume epoch mismatch *or* correctness — log `original_pts` vs `CACurrentMediaTime()` in the same breath.
