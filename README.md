@@ -30,10 +30,14 @@ first time.
 1. Get the `.dmg` (from a [Release](../../releases) if one's published, or
    build it yourself — see [Development](#development) below).
 2. Open the `.dmg` and drag **Screen Reflection.app** into **Applications**.
-3. Since the app is unsigned, a normal double-click will say it "can't be
-   opened" or "is damaged." Instead, **Control-click (or right-click)
-   Screen Reflection.app → Open**, then confirm **Open** in the dialog. You
-   only need to do this once — after that it launches normally, including
+3. Since the app is unsigned, macOS Gatekeeper will block it on first launch.
+   - **macOS 15 (Sequoia) and later:** try to open **Screen Reflection.app**
+     once, dismiss the warning, then go to **System Settings → Privacy &
+     Security**, scroll down, and click **Open Anyway**.
+   - **Older macOS:** **Control-click (or right-click) Screen Reflection.app
+     → Open**, then confirm **Open** in the dialog.
+
+   You only need to do this once — after that it launches normally, including
    via Spotlight.
 4. The first time you use **Snap Now** or **Start Mirroring**, macOS will ask
    for Accessibility or Screen Recording permission respectively — see
@@ -79,12 +83,14 @@ first time.
 
 ## Permissions
 
-**Accessibility** — Snapping another app's window needs this (implemented
-via AppleScript/System Events window resizing, not a hidden or invasive
-API). The first time you use Snap, if permission hasn't been granted yet, a
-banner with an **Open Settings** button takes you straight to **System
-Settings → Privacy & Security → Accessibility**. Enable Screen Reflection
-there and try Snap again.
+**Accessibility & Automation** — Snapping another app's window needs both
+**Accessibility** and **Automation** (for **System Events**, implemented via
+AppleScript window resizing rather than a hidden or invasive API). The first
+time you use Snap, macOS will prompt for Automation access (manageable in
+**System Settings → Privacy & Security → Automation**). If Accessibility
+permission hasn't been granted yet, a banner with an **Open Settings** button
+takes you straight to **System Settings → Privacy & Security →
+Accessibility**. Enable Screen Reflection there and try Snap again.
 
 **Screen Recording** — Live mirroring needs this (via Apple's
 ScreenCaptureKit). The first time you click **Start Mirroring**, if
@@ -146,11 +152,6 @@ failures use the JPEG canvas path.
 
 ### Known limitations
 
-Moving an active guide to a different display updates the capture geometry but
-does not migrate ScreenCaptureKit's display content filter. Stop and restart
-mirroring after crossing displays. The bounded region-update retry path does
-not attempt that content-filter migration.
-
 Although `screencapturekit` advertises macOS 12.3 support, version 8.0.1's Swift
 bridge declares macOS 13 in `Package.swift`. Actual macOS 12.3 runtime support
 therefore remains unverified.
@@ -184,3 +185,7 @@ on startup. To ship a version that shows up there:
 The private key lives at `~/.tauri/screen-reflection-updater.key` (outside
 the repo — never commit it). Losing it means existing installs can no
 longer verify future updates.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
