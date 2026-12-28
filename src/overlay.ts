@@ -1,6 +1,7 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
-import { BORDER, FRAME_CHANGED_EVENT, applyFrameRect, readFrameRect, type FrameRect } from "./frame";
+import { BORDER, FRAME_CHANGED_EVENT, MIN_GUIDE_SIZE, applyFrameRect, readFrameRect, type FrameRect } from "./frame";
+import { AsyncDragController, FrameApplyQueue } from "./guideMath.ts";
 
 type Corner = "NW" | "NE" | "SW" | "SE";
 type Mode = { kind: "move" } | { kind: "resize"; corner: Corner };
@@ -20,12 +21,12 @@ document.body.classList.add(`role-${role}`);
 // *second* click (the first just activates it). Focus proactively on
 // hover so dragging/resizing works on the very first real click, even
 // after focus moved to the main control panel in between.
-let isDragging = false;
+const dragController = new AsyncDragController<FrameRect, MouseEvent>();
 document.body.addEventListener("mouseenter", () => {
-  if (!isDragging) currentWindow.setFocus();
+  if (!dragController.isDragging) currentWindow.setFocus();
 });
 
-const MIN_SIZE = 80;
+const MIN_SIZE = MIN_GUIDE_SIZE;
 
 function cornerFor(edge: "left" | "right"): Corner {
   if (role === "top") return edge === "left" ? "NW" : "NE";
@@ -70,45 +71,32 @@ function applyDelta(start: FrameRect, mode: Mode, dx: number, dy: number): Frame
   return { x, y, width, height };
 }
 
-let pendingFrame: FrameRect | null = null;
-let rafScheduled = false;
+const frameQueue = new FrameApplyQueue(
+  applyFrameRect,
+  (cb) => requestAnimationFrame(cb),
+  (err) => console.error("Failed to apply guide frame", err),
+);
 
 function scheduleApply(frame: FrameRect) {
-  pendingFrame = frame;
-  if (rafScheduled) return;
-  rafScheduled = true;
-  requestAnimationFrame(async () => {
-    rafScheduled = false;
-    if (pendingFrame) await applyFrameRect(pendingFrame);
-  });
+  frameQueue.enqueue(frame);
 }
 
-function beginDrag(mode: Mode, startEvent: MouseEvent, startFrame: FrameRect) {
-  const startScreenX = startEvent.screenX;
-  const startScreenY = startEvent.screenY;
-  isDragging = true;
-
-  function onMove(e: MouseEvent) {
-    const dx = e.screenX - startScreenX;
-    const dy = e.screenY - startScreenY;
-    scheduleApply(applyDelta(startFrame, mode, dx, dy));
-  }
-  function onUp() {
-    isDragging = false;
-    window.removeEventListener("mousemove", onMove);
-    window.removeEventListener("mouseup", onUp);
-  }
-  window.addEventListener("mousemove", onMove);
-  window.addEventListener("mouseup", onUp);
-}
-
-document.body.addEventListener("mousedown", async (e) => {
+document.body.addEventListener("mousedown", (e) => {
   if (e.button !== 0) return;
   e.preventDefault();
   const mode = computeMode(e.clientX);
-  const startFrame = await readFrameRect();
-  if (!startFrame) return;
-  beginDrag(mode, e, startFrame);
+  const startScreenX = e.screenX;
+  const startScreenY = e.screenY;
+  void dragController.start({
+    readStartFrame: readFrameRect,
+    onMove: (moveEvent, startFrame) => {
+      const dx = moveEvent.screenX - startScreenX;
+      const dy = moveEvent.screenY - startScreenY;
+      scheduleApply(applyDelta(startFrame, mode, dx, dy));
+    },
+    addWindowListener: (type, listener) => window.addEventListener(type, listener),
+    removeWindowListener: (type, listener) => window.removeEventListener(type, listener),
+  });
 });
 
 if (role === "top" || role === "bottom") {

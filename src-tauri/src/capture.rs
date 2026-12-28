@@ -358,18 +358,22 @@ fn build_config(
         .with_queue_depth(8)
 }
 
-fn encode_frame(sample: &CMSampleBuffer) -> Option<Vec<u8>> {
-    let pixel_buffer = sample.image_buffer()?;
-    let guard = pixel_buffer.lock(CVPixelBufferLockFlags::READ_ONLY).ok()?;
-    let width = guard.width() as u32;
-    let height = guard.height() as u32;
-    let stride = guard.bytes_per_row();
-    let data = guard.as_slice();
-
-    let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
-    for row_idx in 0..height as usize {
-        let row_start = row_idx * stride;
-        let row = &data[row_start..row_start + width as usize * 4];
+fn bgra_to_rgb(data: &[u8], width: u32, height: u32, stride: usize) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let width_usize = usize::try_from(width).ok()?;
+    let height_usize = usize::try_from(height).ok()?;
+    let row_bytes = width_usize.checked_mul(4)?;
+    if stride < row_bytes {
+        return None;
+    }
+    let rgb_len = width_usize.checked_mul(height_usize)?.checked_mul(3)?;
+    let mut rgb = Vec::with_capacity(rgb_len);
+    for row_idx in 0..height_usize {
+        let row_start = row_idx.checked_mul(stride)?;
+        let row_end = row_start.checked_add(row_bytes)?;
+        let row = data.get(row_start..row_end)?;
         for px in row.chunks_exact(4) {
             // Source is BGRA; JPEG encoding below wants RGB.
             rgb.push(px[2]);
@@ -377,6 +381,46 @@ fn encode_frame(sample: &CMSampleBuffer) -> Option<Vec<u8>> {
             rgb.push(px[0]);
         }
     }
+    Some(rgb)
+}
+
+struct FrameInFlightGuard<'a> {
+    flag: &'a AtomicBool,
+    armed: bool,
+}
+
+impl<'a> FrameInFlightGuard<'a> {
+    fn try_acquire(flag: &'a AtomicBool) -> Option<Self> {
+        if flag.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(Self { flag, armed: true })
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for FrameInFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(false, Ordering::Release);
+        }
+    }
+}
+
+fn encode_frame(sample: &CMSampleBuffer) -> Option<Vec<u8>> {
+    let pixel_buffer = sample.image_buffer()?;
+    if PixelFormat::from(pixel_buffer.pixel_format()) != PixelFormat::BGRA {
+        return None;
+    }
+    let guard = pixel_buffer.lock(CVPixelBufferLockFlags::READ_ONLY).ok()?;
+    let width = u32::try_from(guard.width()).ok()?;
+    let height = u32::try_from(guard.height()).ok()?;
+    let stride = guard.bytes_per_row();
+    let data = guard.as_slice();
+    let rgb = bgra_to_rgb(data, width, height, stride)?;
 
     let img = image::RgbImage::from_raw(width, height, rgb)?;
     let mut jpeg = Vec::new();
@@ -664,23 +708,24 @@ fn start_fresh_capture(
                     }
                     // At most one frame may be encoding, crossing IPC, decoding,
                     // or painting. The mirror acknowledges each painted frame.
-                    if frame_in_flight.swap(true, Ordering::AcqRel) {
+                    // The RAII guard guarantees the latch clears on early return
+                    // or unwind if SCK catches a panic inside the callback.
+                    let Some(mut in_flight_guard) = FrameInFlightGuard::try_acquire(&frame_in_flight)
+                    else {
                         return;
-                    }
+                    };
 
                     let Some(bytes) = encode_frame(&sample) else {
-                        frame_in_flight.store(false, Ordering::Release);
                         return;
                     };
                     if !callback_active.load(Ordering::Acquire) {
-                        frame_in_flight.store(false, Ordering::Release);
                         return;
                     }
                     let byte_len = bytes.len();
                     if callback_channel.send(Response::new(bytes)).is_err() {
-                        frame_in_flight.store(false, Ordering::Release);
                         return;
                     }
+                    in_flight_guard.disarm();
                     if let Ok(mut stats) = jpeg_stats.lock() {
                         stats.0 += 1;
                         stats.1 += byte_len as u64;
@@ -1276,8 +1321,55 @@ pub fn stop_capture(app: &AppHandle) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        acknowledgement_matches, resolve_self_exclusion, select_display_index, SelfExclusion,
+        acknowledgement_matches, bgra_to_rgb, resolve_self_exclusion, select_display_index,
+        FrameInFlightGuard, SelfExclusion,
     };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn bgra_to_rgb_rejects_invalid_bounds_and_converts_padded_rows() {
+        assert_eq!(bgra_to_rgb(&[], 4, 4, 16), None);
+        assert_eq!(bgra_to_rgb(&[0; 16], 4, 4, 12), None);
+        assert_eq!(bgra_to_rgb(&[0; 16], 0, 4, 0), None);
+        assert_eq!(bgra_to_rgb(&[0; 16], 4, 0, 16), None);
+        // Truncated second row.
+        assert_eq!(bgra_to_rgb(&[0; 19], 2, 2, 12), None);
+
+        // 2x2 BGRA with 4-byte row padding (stride = 12).
+        let data = [
+            10, 20, 30, 255, 40, 50, 60, 255, 99, 99, 99, 99, // row 0 + padding
+            70, 80, 90, 255, 100, 110, 120, 255, 88, 88, 88, 88, // row 1 + padding
+        ];
+        assert_eq!(
+            bgra_to_rgb(&data, 2, 2, 12),
+            Some(vec![30, 20, 10, 60, 50, 40, 90, 80, 70, 120, 110, 100])
+        );
+    }
+
+    #[test]
+    fn frame_in_flight_guard_clears_on_drop_and_unwind_unless_disarmed() {
+        let flag = AtomicBool::new(false);
+        {
+            let guard = FrameInFlightGuard::try_acquire(&flag).expect("should acquire");
+            assert!(flag.load(Ordering::Acquire));
+            assert!(FrameInFlightGuard::try_acquire(&flag).is_none());
+            drop(guard);
+        }
+        assert!(!flag.load(Ordering::Acquire));
+
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = FrameInFlightGuard::try_acquire(&flag).expect("should acquire");
+            panic!("simulated encode panic");
+        }));
+        assert!(unwind.is_err());
+        assert!(!flag.load(Ordering::Acquire));
+
+        {
+            let mut guard = FrameInFlightGuard::try_acquire(&flag).expect("should acquire");
+            guard.disarm();
+        }
+        assert!(flag.load(Ordering::Acquire));
+    }
 
     #[test]
     fn jpeg_acknowledgements_are_scoped_to_their_request() {

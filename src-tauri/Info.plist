@@ -4,5 +4,7 @@
 <dict>
     <key>NSScreenCaptureUsageDescription</key>
     <string>Screen Reflection needs Screen Recording permission to mirror the zone you've framed into a shareable window.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Screen Reflection needs Automation permission for System Events to snap another app's window to your guide frame.</string>
 </dict>
 </plist>

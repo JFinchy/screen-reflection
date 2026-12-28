@@ -1,17 +1,15 @@
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { LogicalPosition, LogicalSize } from "@tauri-apps/api/dpi";
 import { emit } from "@tauri-apps/api/event";
+import {
+  BORDER,
+  MIN_GUIDE_SIZE,
+  clampGuideSize,
+  computeFrameRectFromPhysical,
+  type FrameRect,
+} from "./guideMath.ts";
 
-export interface FrameRect {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-
-// Thickness (in points) of each border-strip window — this is both the
-// visual line's hit zone and the size of the corner resize handles.
-export const BORDER = 18;
+export { BORDER, MIN_GUIDE_SIZE, type FrameRect };
 
 export const FRAME_CHANGED_EVENT = "guide-frame-changed";
 
@@ -44,8 +42,15 @@ async function getGuideWindows(): Promise<Partial<Record<GuideLabel, WebviewWind
 }
 
 export async function applyFrameRect(frame: FrameRect, broadcast = true): Promise<void> {
+  const clamped = clampGuideSize(frame.width, frame.height);
+  const safeFrame: FrameRect = {
+    x: frame.x,
+    y: frame.y,
+    width: clamped.width,
+    height: clamped.height,
+  };
   const windows = await getGuideWindows();
-  const rects = stripRects(frame);
+  const rects = stripRects(safeFrame);
   await Promise.all(
     GUIDE_LABELS.map(async (label) => {
       const w = windows[label];
@@ -56,7 +61,7 @@ export async function applyFrameRect(frame: FrameRect, broadcast = true): Promis
     }),
   );
   if (broadcast) {
-    await emit(FRAME_CHANGED_EVENT, frame);
+    await emit(FRAME_CHANGED_EVENT, safeFrame);
   }
 }
 
@@ -85,15 +90,19 @@ export async function readFrameRect(): Promise<FrameRect | null> {
   const bottom = await WebviewWindow.getByLabel("guide-bottom");
   if (!top || !bottom) return null;
   if (!(await top.isVisible()) || !(await bottom.isVisible())) return null;
-  const scale = await top.scaleFactor();
+  const topScale = await top.scaleFactor();
+  const bottomScale = await bottom.scaleFactor();
   const topPos = await top.outerPosition();
   const topSize = await top.outerSize();
   const bottomPos = await bottom.outerPosition();
   const bottomSize = await bottom.outerSize();
-  const x = topPos.x / scale;
-  const y = topPos.y / scale;
-  const width = topSize.width / scale;
-  const height = (bottomPos.y + bottomSize.height) / scale - y;
-  if (width <= BORDER * 2 || height <= BORDER * 2) return null;
-  return { x, y, width, height };
+  return computeFrameRectFromPhysical({
+    topX: topPos.x,
+    topY: topPos.y,
+    topWidth: topSize.width,
+    topScale,
+    bottomY: bottomPos.y,
+    bottomHeight: bottomSize.height,
+    bottomScale,
+  });
 }
