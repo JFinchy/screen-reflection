@@ -21,6 +21,55 @@ It gives you three things:
    is instantly resized and moved to match the guide exactly, useful when you
    want to share that app's own window directly instead of the live mirror.
 
+## How it works
+
+```mermaid
+flowchart LR
+  subgraph Desktop["Your Desktop"]
+    direction TB
+    Controls["Studio HUD & Menu Bar\nPresets · Snap App · Fit Guide"]
+    Guide["Guide Frame\n4 click-through border strips"]
+    Apps["Any App Windows\nDrag in & out of the zone"]
+  end
+
+  subgraph Pipeline["macOS Capture Pipeline (Rust)"]
+    direction TB
+    SCK["ScreenCaptureKit\nCrops to zone · Excludes self"]
+    Native["Native GPU Path (macOS 14+)\nIOSurface → AVSampleBufferDisplayLayer"]
+    Fallback["JPEG Fallback (macOS 12.3–13)\n1-frame ACK backpressure → Canvas"]
+  end
+
+  subgraph Share["Live Window Share"]
+    direction TB
+    Mirror["Screen Reflection Window\nAlways reflects the framed zone"]
+    Call["Slack Huddle / Zoom / Meet\nShare Window → Screen Reflection"]
+  end
+
+  Controls -->|Position & resize| Guide
+  Controls -.->|Snap / Fit| Apps
+  Guide -->|Capture rect| SCK
+  Apps -->|Visible pixels| SCK
+  SCK -->|Zero-copy BGRA| Native
+  SCK -.->|Fallback| Fallback
+  Native --> Mirror
+  Fallback -.-> Mirror
+  Mirror -->|Window share| Call
+
+  classDef guide fill:#fff1f2,stroke:#e11d48,stroke-width:2px,color:#881337
+  classDef control fill:#f1f5f9,stroke:#475569,stroke-width:1.5px,color:#0f172a
+  classDef neutral fill:#f8fafc,stroke:#64748b,stroke-width:1.5px,color:#0f172a
+  classDef native fill:#ecfdf5,stroke:#059669,stroke-width:2px,color:#064e3b
+  classDef fallback fill:#fffbeb,stroke:#d97706,stroke-width:1.5px,stroke-dasharray:4 3,color:#78350f
+  classDef output fill:#eff6ff,stroke:#2563eb,stroke-width:2px,color:#1e3a8a
+
+  class Guide guide
+  class Controls control
+  class Apps neutral
+  class SCK,Native native
+  class Fallback fallback
+  class Mirror,Call output
+```
+
 ## Installing it
 
 Screen Reflection isn't notarized or code-signed (no Apple Developer account
