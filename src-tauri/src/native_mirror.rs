@@ -386,6 +386,18 @@ fn record_retime_failure(access: &Arc<Mutex<RendererAccess>>) -> bool {
     access.retime_failures >= 5
 }
 
+fn should_drop_imageless_sample(frame_status: Option<SCFrameStatus>) -> bool {
+    matches!(
+        frame_status,
+        None | Some(
+            SCFrameStatus::Idle
+                | SCFrameStatus::Blank
+                | SCFrameStatus::Suspended
+                | SCFrameStatus::Stopped
+        )
+    )
+}
+
 /// Enqueue the original SCK sample's IOSurface pixels. The one deliberate
 /// rewrite is timing: ScreenCaptureKit presentation timestamps are not on the
 /// host/CACurrentMediaTime clock AVFoundation presents against, so each sample
@@ -470,10 +482,11 @@ pub fn enqueue_sample(
     }
 
     let Some(pixel_buffer) = sample.image_buffer() else {
-        // Only idle samples may legitimately lack pixels. Any other status
-        // arriving without an image buffer means the stream changed under us;
-        // fall back rather than freezing on the last frame.
-        if matches!(frame_status, Some(SCFrameStatus::Idle)) {
+        // screencapturekit 8.0.1 returns `None` for frame_status() on macOS 26
+        // even for normal Idle/Blank/Suspended callbacks without pixels. Only
+        // genuinely active status values missing an image buffer are fatal;
+        // silent/black streams remain covered by FIRST_FRAME_TIMEOUT + timer.
+        if should_drop_imageless_sample(frame_status) {
             record_drop(access, |g| g.dropped_idle += 1);
             return Ok(());
         }
@@ -612,11 +625,15 @@ pub fn enqueue_sample(
     }
 
     let sample_pointer = sample.as_ptr().cast::<CoreMediaSampleBuffer>();
-    // SAFETY: ScreenCaptureKit's owned CMSampleBuffer wraps a valid
-    // CMSampleBufferRef. The owned SCK value remains alive for this synchronous
-    // call, so temporarily borrowing the +0 pointer as objc2's zero-sized CF
-    // wrapper is valid. We do not construct an owning retained wrapper; the
-    // renderer retains whatever it needs and receives the original timestamps.
+    if sample_pointer.is_null() {
+        return Err("sample buffer pointer is null".to_string());
+    }
+    // SAFETY: ScreenCaptureKit's owned CMSampleBuffer wraps a non-null valid
+    // CMSampleBufferRef (checked above). The owned SCK value remains alive for
+    // this synchronous call, so temporarily borrowing the +0 pointer as objc2's
+    // zero-sized CF wrapper is valid. We do not construct an owning retained
+    // wrapper; the renderer retains whatever it needs and receives the original
+    // timestamps.
     let core_media_sample = unsafe { &*sample_pointer };
     // SAFETY: The renderer is live and mutex-protected as described above, and
     // Apple explicitly supports background enqueueing through this object.
@@ -667,16 +684,27 @@ pub fn enqueue_sample(
 /// queue—holding them can starve ScreenCaptureKit's surface pool and stall
 /// the stream after a few frames. Per CoreMedia docs this attachment must be
 /// set via the sample attachments array + CFDictionarySetValue.
+unsafe fn first_cfarray_value(array: *const std::ffi::c_void) -> Option<*mut std::ffi::c_void> {
+    extern "C" {
+        fn CFArrayGetCount(array: *const std::ffi::c_void) -> isize;
+        fn CFArrayGetValueAtIndex(
+            array: *const std::ffi::c_void,
+            idx: isize,
+        ) -> *const std::ffi::c_void;
+    }
+    if array.is_null() || CFArrayGetCount(array) <= 0 {
+        return None;
+    }
+    let value = CFArrayGetValueAtIndex(array, 0).cast_mut();
+    (!value.is_null()).then_some(value)
+}
+
 fn mark_display_immediately(sample: &CMSampleBuffer) {
     unsafe {
         extern "C" {
             fn CMSampleBufferGetSampleAttachmentsArray(
                 sbuf: *const std::ffi::c_void,
                 create_if_necessary: bool,
-            ) -> *const std::ffi::c_void;
-            fn CFArrayGetValueAtIndex(
-                array: *const std::ffi::c_void,
-                idx: isize,
             ) -> *const std::ffi::c_void;
             fn CFDictionarySetValue(
                 dict: *mut std::ffi::c_void,
@@ -687,14 +715,13 @@ fn mark_display_immediately(sample: &CMSampleBuffer) {
             static kCFBooleanTrue: *const std::ffi::c_void;
         }
         let sbuf = sample.as_ptr().cast::<std::ffi::c_void>();
+        if sbuf.is_null() {
+            return;
+        }
         let attachments = CMSampleBufferGetSampleAttachmentsArray(sbuf, true);
-        if attachments.is_null() {
+        let Some(dict) = first_cfarray_value(attachments) else {
             return;
-        }
-        let dict = CFArrayGetValueAtIndex(attachments, 0).cast_mut();
-        if dict.is_null() {
-            return;
-        }
+        };
         CFDictionarySetValue(
             dict,
             kCMSampleAttachmentKey_DisplayImmediately,
@@ -760,8 +787,44 @@ pub fn sync_layer_frame(mtm: MainThreadMarker, generation: u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{host_media_time, usable_output_presentation_timestamp};
+    use super::{
+        first_cfarray_value, host_media_time, should_drop_imageless_sample,
+        usable_output_presentation_timestamp,
+    };
+    use screencapturekit::cm::SCFrameStatus;
     use screencapturekit::prelude::CMTime;
+
+    #[test]
+    fn first_cfarray_value_handles_null_and_empty_arrays() {
+        unsafe {
+            assert_eq!(first_cfarray_value(std::ptr::null()), None);
+
+            extern "C" {
+                fn CFArrayCreate(
+                    allocator: *const std::ffi::c_void,
+                    values: *const *const std::ffi::c_void,
+                    num_values: isize,
+                    call_backs: *const std::ffi::c_void,
+                ) -> *const std::ffi::c_void;
+                fn CFRelease(cf: *const std::ffi::c_void);
+            }
+            let empty = CFArrayCreate(std::ptr::null(), std::ptr::null(), 0, std::ptr::null());
+            assert!(!empty.is_null());
+            assert_eq!(first_cfarray_value(empty), None);
+            CFRelease(empty);
+        }
+    }
+
+    #[test]
+    fn imageless_samples_drop_benign_and_unknown_statuses_only() {
+        assert!(should_drop_imageless_sample(None));
+        assert!(should_drop_imageless_sample(Some(SCFrameStatus::Idle)));
+        assert!(should_drop_imageless_sample(Some(SCFrameStatus::Blank)));
+        assert!(should_drop_imageless_sample(Some(SCFrameStatus::Suspended)));
+        assert!(should_drop_imageless_sample(Some(SCFrameStatus::Stopped)));
+        assert!(!should_drop_imageless_sample(Some(SCFrameStatus::Started)));
+        assert!(!should_drop_imageless_sample(Some(SCFrameStatus::Complete)));
+    }
 
     #[test]
     fn output_timestamp_must_be_finite_valid_and_have_a_timescale() {

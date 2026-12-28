@@ -20,6 +20,13 @@ import {
   showFrame,
   type FrameRect,
 } from "./frame";
+import {
+  clampAspectLockedGuideSize,
+  clampGuideSize,
+  isValidGuideSize,
+  mirrorRegionRetryDelayMs,
+  shouldRescheduleMirrorRegionInFinally,
+} from "./guideMath.ts";
 import { MirrorRequestGate } from "./mirrorRequestGate.ts";
 
 let monitorList: MonitorInfo[] = [];
@@ -198,8 +205,7 @@ function applyPreset(target: ResolutionTarget) {
 function centeredFrameRect(): FrameRect | null {
   const d = currentDisplay();
   if (!d) return null;
-  const width = Number(widthInput.value);
-  const height = Number(heightInput.value);
+  const { width, height } = clampGuideSize(Number(widthInput.value), Number(heightInput.value));
   const dPointsW = d.width / d.scaleFactor;
   const dPointsH = d.height / d.scaleFactor;
   const x = d.x / d.scaleFactor + (dPointsW - width) / 2;
@@ -236,6 +242,7 @@ async function updateGuideLive() {
 
   const width = Number(widthInput.value);
   const height = Number(heightInput.value);
+  if (!isValidGuideSize(width, height)) return;
   const current = await readFrameRect();
   if (!current) return;
   const centerX = current.x + current.width / 2;
@@ -285,7 +292,7 @@ async function flushMirrorRegionUpdate() {
     if (queuedMirrorRegion === null && mirrorRegionRetryCount < MIRROR_REGION_MAX_RETRIES) {
       mirrorRegionRetryCount += 1;
       queuedMirrorRegion = region;
-      scheduleMirrorRegionFlush(250 * 2 ** (mirrorRegionRetryCount - 1));
+      scheduleMirrorRegionFlush(mirrorRegionRetryDelayMs(mirrorRegionRetryCount));
     } else if (queuedMirrorRegion === null) {
       // Capture is still healthy at the last applied geometry. Surface a clear
       // terminal reconciliation action instead of silently abandoning this one.
@@ -294,7 +301,9 @@ async function flushMirrorRegionUpdate() {
     }
   } finally {
     mirrorRegionUpdateRunning = false;
-    if (queuedMirrorRegion) scheduleMirrorRegionFlush();
+    if (shouldRescheduleMirrorRegionInFinally(queuedMirrorRegion !== null, mirrorRegionTimer !== null)) {
+      scheduleMirrorRegionFlush();
+    }
   }
 }
 
@@ -682,6 +691,9 @@ function reportSnapError(err: unknown, noTargetMessage: string) {
   if (e.kind === "accessibility_permission") {
     a11yBanner.hidden = false;
     snapStatusEl.textContent = "";
+  } else if (e.kind === "automation_permission") {
+    snapStatusEl.textContent =
+      "Allow Automation for System Events in System Settings → Privacy & Security → Automation.";
   } else if (e.kind === "no_target") {
     snapStatusEl.textContent = noTargetMessage;
   } else {
@@ -693,6 +705,10 @@ async function snap() {
   const processName = targetAppSelect.value;
   if (!processName) return;
   snapStatusEl.textContent = "";
+  if (!(await isFrameVisible()) || !(await readFrameRect())) {
+    snapStatusEl.textContent = "Show the guide first.";
+    return;
+  }
   try {
     const name = await invoke<string>("snap_target_window", { processName });
     snapStatusEl.textContent = `Snapped "${name}" to the guide frame.`;
@@ -735,10 +751,44 @@ widthInput.addEventListener("input", () => {
   updateGuideLive();
 });
 
+widthInput.addEventListener("change", () => {
+  const next =
+    aspect === "free"
+      ? clampGuideSize(Number(widthInput.value), Number(heightInput.value))
+      : clampAspectLockedGuideSize(
+          "width",
+          Number(widthInput.value),
+          Number(heightInput.value),
+          (w) => heightForWidth(w, aspect),
+          (h) => widthForHeight(h, aspect),
+        );
+  widthInput.value = String(next.width);
+  heightInput.value = String(next.height);
+  updateBadge();
+  updateGuideLive();
+});
+
 heightInput.addEventListener("input", () => {
   if (aspect !== "free") {
     widthInput.value = String(widthForHeight(Number(heightInput.value), aspect));
   }
+  updateBadge();
+  updateGuideLive();
+});
+
+heightInput.addEventListener("change", () => {
+  const next =
+    aspect === "free"
+      ? clampGuideSize(Number(widthInput.value), Number(heightInput.value))
+      : clampAspectLockedGuideSize(
+          "height",
+          Number(widthInput.value),
+          Number(heightInput.value),
+          (w) => heightForWidth(w, aspect),
+          (h) => widthForHeight(h, aspect),
+        );
+  widthInput.value = String(next.width);
+  heightInput.value = String(next.height);
   updateBadge();
   updateGuideLive();
 });

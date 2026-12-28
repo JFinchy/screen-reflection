@@ -12,7 +12,7 @@ identity (never ad-hoc), verifies the signature, and installs it to
 /Applications/Screen Reflection.app so macOS keeps your Screen Recording grant.
 
 Options:
-  --reset-tcc   Reset Screen Recording and Accessibility permissions for com.jacobfinch.screen-reflection
+  --reset-tcc   Reset Screen Recording, Accessibility, and Apple Events permissions for com.jacobfinch.screen-reflection
   -h, --help    Show this help message
 EOF
 }
@@ -101,7 +101,8 @@ codesign --verify --deep --strict "$INSTALLED_APP"
 if ((RESET_TCC == 1)); then
   tccutil reset ScreenCapture com.jacobfinch.screen-reflection
   tccutil reset Accessibility com.jacobfinch.screen-reflection
-  echo "Reset ScreenCapture and Accessibility TCC permissions for com.jacobfinch.screen-reflection."
+  tccutil reset AppleEvents com.jacobfinch.screen-reflection
+  echo "Reset ScreenCapture, Accessibility, and AppleEvents TCC permissions for com.jacobfinch.screen-reflection."
 fi
 
 echo "Installed signed app to $INSTALLED_APP:"
