@@ -21,6 +21,7 @@ import {
   type FrameRect,
 } from "./frame";
 import {
+  clampAspectLockedGuideSize,
   clampGuideSize,
   isValidGuideSize,
   mirrorRegionRetryDelayMs,
@@ -751,13 +752,18 @@ widthInput.addEventListener("input", () => {
 });
 
 widthInput.addEventListener("change", () => {
-  const clamped = clampGuideSize(Number(widthInput.value), Number(heightInput.value));
-  widthInput.value = String(clamped.width);
-  if (aspect !== "free") {
-    heightInput.value = String(heightForWidth(clamped.width, aspect));
-  } else {
-    heightInput.value = String(clamped.height);
-  }
+  const next =
+    aspect === "free"
+      ? clampGuideSize(Number(widthInput.value), Number(heightInput.value))
+      : clampAspectLockedGuideSize(
+          "width",
+          Number(widthInput.value),
+          Number(heightInput.value),
+          (w) => heightForWidth(w, aspect),
+          (h) => widthForHeight(h, aspect),
+        );
+  widthInput.value = String(next.width);
+  heightInput.value = String(next.height);
   updateBadge();
   updateGuideLive();
 });
@@ -771,13 +777,18 @@ heightInput.addEventListener("input", () => {
 });
 
 heightInput.addEventListener("change", () => {
-  const clamped = clampGuideSize(Number(widthInput.value), Number(heightInput.value));
-  heightInput.value = String(clamped.height);
-  if (aspect !== "free") {
-    widthInput.value = String(widthForHeight(clamped.height, aspect));
-  } else {
-    widthInput.value = String(clamped.width);
-  }
+  const next =
+    aspect === "free"
+      ? clampGuideSize(Number(widthInput.value), Number(heightInput.value))
+      : clampAspectLockedGuideSize(
+          "height",
+          Number(widthInput.value),
+          Number(heightInput.value),
+          (w) => heightForWidth(w, aspect),
+          (h) => widthForHeight(h, aspect),
+        );
+  widthInput.value = String(next.width);
+  heightInput.value = String(next.height);
   updateBadge();
   updateGuideLive();
 });

@@ -57,6 +57,34 @@ export function clampGuideSize(width: number, height: number): { width: number; 
   return { width: safeWidth, height: safeHeight };
 }
 
+export function clampAspectLockedGuideSize(
+  editedAxis: "width" | "height",
+  width: number,
+  height: number,
+  heightForWidthFn: (w: number) => number,
+  widthForHeightFn: (h: number) => number,
+): { width: number; height: number } {
+  const clamped = clampGuideSize(width, height);
+  if (editedAxis === "width") {
+    const derivedHeight = heightForWidthFn(clamped.width);
+    if (derivedHeight < MIN_GUIDE_SIZE) {
+      return {
+        width: Math.max(MIN_GUIDE_SIZE, Math.round(widthForHeightFn(MIN_GUIDE_SIZE))),
+        height: MIN_GUIDE_SIZE,
+      };
+    }
+    return { width: clamped.width, height: Math.round(derivedHeight) };
+  }
+  const derivedWidth = widthForHeightFn(clamped.height);
+  if (derivedWidth < MIN_GUIDE_SIZE) {
+    return {
+      width: MIN_GUIDE_SIZE,
+      height: Math.max(MIN_GUIDE_SIZE, Math.round(heightForWidthFn(MIN_GUIDE_SIZE))),
+    };
+  }
+  return { width: Math.round(derivedWidth), height: clamped.height };
+}
+
 /**
  * Serializes async frame applies so dragging never launches overlapping
  * multi-window IPC sequences that can interleave or emit stale geometry.

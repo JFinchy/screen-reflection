@@ -625,11 +625,15 @@ pub fn enqueue_sample(
     }
 
     let sample_pointer = sample.as_ptr().cast::<CoreMediaSampleBuffer>();
-    // SAFETY: ScreenCaptureKit's owned CMSampleBuffer wraps a valid
-    // CMSampleBufferRef. The owned SCK value remains alive for this synchronous
-    // call, so temporarily borrowing the +0 pointer as objc2's zero-sized CF
-    // wrapper is valid. We do not construct an owning retained wrapper; the
-    // renderer retains whatever it needs and receives the original timestamps.
+    if sample_pointer.is_null() {
+        return Err("sample buffer pointer is null".to_string());
+    }
+    // SAFETY: ScreenCaptureKit's owned CMSampleBuffer wraps a non-null valid
+    // CMSampleBufferRef (checked above). The owned SCK value remains alive for
+    // this synchronous call, so temporarily borrowing the +0 pointer as objc2's
+    // zero-sized CF wrapper is valid. We do not construct an owning retained
+    // wrapper; the renderer retains whatever it needs and receives the original
+    // timestamps.
     let core_media_sample = unsafe { &*sample_pointer };
     // SAFETY: The renderer is live and mutex-protected as described above, and
     // Apple explicitly supports background enqueueing through this object.

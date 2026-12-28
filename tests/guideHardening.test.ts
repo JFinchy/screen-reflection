@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   AsyncDragController,
   FrameApplyQueue,
+  clampAspectLockedGuideSize,
   clampGuideSize,
   computeFrameRectFromPhysical,
   isValidGuideSize,
@@ -78,6 +79,22 @@ test("guide size validation and clamping prevent collapsing below minimum", () =
   assert.deepEqual(clampGuideSize(0, Number.NaN), { width: 80, height: 80 });
   assert.deepEqual(clampGuideSize(8, 36), { width: 80, height: 80 });
   assert.deepEqual(clampGuideSize(960.4, 540.6), { width: 960, height: 541 });
+
+  // 16:9 width=100 would derive height=56 (<80); clamp both axes while preserving ratio.
+  const hForW = (w: number) => Math.round((w * 9) / 16);
+  const wForH = (h: number) => Math.round((h * 16) / 9);
+  assert.deepEqual(clampAspectLockedGuideSize("width", 100, 540, hForW, wForH), {
+    width: 142,
+    height: 80,
+  });
+  assert.deepEqual(clampAspectLockedGuideSize("height", 960, 80, hForW, wForH), {
+    width: 142,
+    height: 80,
+  });
+  assert.deepEqual(clampAspectLockedGuideSize("width", 960, 540, hForW, wForH), {
+    width: 960,
+    height: 540,
+  });
 });
 
 test("FrameApplyQueue serializes applies, coalesces intermediates, and recovers from errors", async () => {
